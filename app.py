@@ -110,6 +110,16 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
         .replace("__KUKU_SILVER_MEDAL__", kuku_silver_medal_uri)
         .replace("__KUKU_BRONZE_MEDAL__", kuku_bronze_medal_uri)
     )
+    # 3問連続正解から流れる曲（4〜6.mp3）は大きく聞こえるため、その曲だけBGM音量を7割にする。
+    bgm_volume_hook = "function getTargetBgmVolume() {"
+    assert frontend.count(bgm_volume_hook) == 1
+    frontend = frontend.replace(
+        bgm_volume_hook,
+        "const BGM_TRACK_GAIN = {'4.mp3': 0.7, '5.mp3': 0.7, '6.mp3': 0.7};\n"
+        "  function getTargetBgmVolume() { return baseTargetBgmVolume() * (BGM_TRACK_GAIN[currentBgm] ?? 1); }\n"
+        "  function baseTargetBgmVolume() {",
+        1,
+    )
     digest=hashlib.sha256(frontend.encode('utf-8')).hexdigest()[:16]
     folder=Path(tempfile.gettempdir())/('soroban_stamp_component_'+digest)
     folder.mkdir(parents=True,exist_ok=True)
