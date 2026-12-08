@@ -125,6 +125,73 @@ def _soroban_interval_merge_frontend(frontend):
     return frontend
 
 
+CM_PREVIEW_HEAD_JS = r"""<script>
+// 確認モード（みまもりの「むずかしい」から開いたとき）。この画面では端末にも記録を残さない。
+(function(){const re=/[?&]cm_preview=[0-9a-fA-F-]{36}(?:&|#|$)/;let on=false;try{on=re.test(window.parent.location.search)}catch(e){}try{on=on||re.test(document.referrer||'')}catch(e){}
+ window.CM_PREVIEW=on;if(!on)return;
+ function mem(){const m=new Map();return{get length(){return m.size},key(i){return Array.from(m.keys())[i]??null},getItem(k){k=String(k);return m.has(k)?m.get(k):null},setItem(k,v){m.set(String(k),String(v))},removeItem(k){m.delete(String(k))},clear(){m.clear()}}}
+ const ls=mem(),ss=mem();
+ try{Object.defineProperty(window,'localStorage',{value:ls,configurable:true});Object.defineProperty(window,'sessionStorage',{value:ss,configurable:true});Object.defineProperty(window,'indexedDB',{value:undefined,configurable:true})}catch(e){}
+ window.CM_PREVIEW_SAFE=window.localStorage===ls;
+})();
+</script>"""
+
+# アプリ本体の中（同じ関数スコープ）に入れる。finish/showHome などを確認モード用に差し替える。
+SOROBAN_PREVIEW_JS = r"""
+if(window.CM_PREVIEW){(function(){
+ let args=null,startedFor=null;
+ const ruby=s=>String(s).replace(/\{([^|{}]+)\|([^{}]+)\}/g,'<ruby>$1<rt>$2</rt></ruby>');
+ const style=document.createElement('style');
+ style.textContent='.cm-preview-banner{position:sticky;top:0;z-index:3000;background:#fff1c9;color:#6b4b00;border-bottom:1px solid #e2c56d;padding:6px 12px;font-size:14px;font-weight:700;text-align:center}.cm-preview-end{display:flex;flex-direction:column;align-items:center;padding:28px 16px;text-align:center;gap:16px;color:#24231f}.cm-preview-end[hidden]{display:none}#soroban-app.cm-preview-ended>:not(.cm-preview-end):not(.cm-preview-banner):not(style){display:none!important}.cm-preview-end h2{line-height:2.1;margin:0}.cm-preview-end p{font-size:22px;margin:0}.cm-preview-end button{min-height:52px;padding:8px 22px;font-size:18px;font-weight:700;border-radius:14px;border:0;background:#2f6c5c;color:#fff}.cm-preview .cm-difficult-bar,.cm-preview .cm-save-panel,.cm-preview [data-cm-review]{display:none!important}';
+ document.head.append(style);document.documentElement.classList.add('cm-preview');
+ const banner=document.createElement('div');banner.className='cm-preview-banner';banner.setAttribute('role','status');
+ banner.innerHTML=ruby('{確認|かくにん}モード：この{問題|もんだい}は{記録|きろく}されません');root.prepend(banner);
+ const end=document.createElement('section');end.className='cm-preview-end';end.hidden=true;banner.after(end);
+ const showApp=on=>{root.classList.toggle('cm-preview-ended',!on);try{scheduleAppFrameHeight()}catch(e){}};
+ function panel(text,retry,extra){end.innerHTML='<h2>'+ruby(text)+'</h2>'+(extra?'<p>'+extra+'</p>':'')+(retry?'<button type="button" id="cmPreviewRetry">'+ruby('もう{一度|いちど} この{問題|もんだい}')+'</button>':'');end.hidden=false;showApp(false);
+  const b=document.getElementById('cmPreviewRetry');if(b)b.onclick=()=>{startedFor=null;go()}}
+ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ finish=function(){
+  try{clearChallengeResumeState()}catch(e){}try{stopTimer()}catch(e){}try{stopBgm()}catch(e){}try{hideSorobanHint()}catch(e){}try{stopVoiceRecognition()}catch(e){}
+  locked=true;
+  const a=Array.isArray(answers)?answers[answers.length-1]:null,last=a?.q||(Array.isArray(questions)?questions[0]:null);
+  const head=a?(a.ok?'{正解|せいかい}！':'{残念|ざんねん}…'):'';
+  const detail=(last?esc(questionFormula(last))+' ＝ '+esc(last.answer):'')+(a&&!a.ok?'<br>'+ruby('あなたの{答|こた}え：')+esc(a.user):'');
+  panel((head?head+'<br>':'')+'{確認|かくにん}が{終|お}わりました（{記録|きろく}はされていません）。',true,detail);
+ };
+ const homeBefore=showHome;
+ showHome=function(...a){if(startedFor){try{stopTimer()}catch(e){}try{stopVoiceRecognition()}catch(e){}panel('{確認|かくにん}が{終|お}わりました（{記録|きろく}はされていません）。',true);return}return homeBefore(...a)};
+ showChallengeMenu=function(){return showHome()};
+ function go(){
+  if(!window.CM_PREVIEW_SAFE)return panel('この{画面|がめん}では{確認|かくにん}モードを{使|つか}えません。',false);
+  if(!args||startedFor===args.id)return;
+  if(!args.found)return panel('この{問題|もんだい}は{見|み}つかりませんでした。',false);
+  startedFor=args.id;
+  if(!args.question||!modeInfo[args.mode]){return panel('この{問題|もんだい}は、{確認|かくにん}モードでは{解|と}く{画面|がめん}を{出|だ}せません。',false,esc(args.label||''))}
+  end.hidden=true;showApp(true);
+  try{if(startMode(args.mode,{presetQuestions:[JSON.parse(JSON.stringify(args.question))],totalQuestions:1})===false)panel('この{問題|もんだい}を{開|ひら}けませんでした。',false)}
+  catch(e){panel('この{問題|もんだい}を{開|ひら}けませんでした。',false)}
+ }
+ panel('{問題|もんだい}を{読|よ}み{込|こ}んでいます…',false);
+ window.addEventListener('message',e=>{if(e.source!==parent||e.data?.type!=='streamlit:render')return;
+  const p=e.data.args?.preview_question;if(!p)return;if(!args||args.id!==p.id)args=p;
+  setTimeout(()=>{if(startedFor!==args.id)go()},300);
+ });
+})()}
+"""
+
+SOROBAN_PREVIEW_ANCHOR = "return examOriginalHome(...args)};\n\n})();"
+
+
+def _soroban_preview_frontend(frontend):
+    """みまもりの「むずかしい」一覧から開いた1問を、記録せずに解ける確認モード。"""
+    head = '<meta charset="utf-8">'
+    assert frontend.startswith(head)
+    frontend = head + CM_PREVIEW_HEAD_JS + frontend[len(head):]
+    assert frontend.count(SOROBAN_PREVIEW_ANCHOR) == 1
+    return frontend.replace(SOROBAN_PREVIEW_ANCHOR, "return examOriginalHome(...args)};\n" + SOROBAN_PREVIEW_JS + "\n})();", 1)
+
+
 @st.cache_resource(max_entries=2)
 def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, kuku_silver_medal_uri, kuku_bronze_medal_uri):
     frontend = __import__('zlib').decompress(__import__('base64').b64decode(packed_html)).decode('utf-8')
@@ -148,6 +215,7 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     )
     frontend = _soroban_interval_merge_frontend(frontend)
     frontend = _mic_raw_frontend(frontend)
+    frontend = _soroban_preview_frontend(frontend)
     digest=hashlib.sha256(frontend.encode('utf-8')).hexdigest()[:16]
     folder=Path(tempfile.gettempdir())/('soroban_stamp_component_'+digest)
     folder.mkdir(parents=True,exist_ok=True)
@@ -844,6 +912,79 @@ def cm_render_review(assignment, profile):
             print('Soroban review save needs retry: ' + type(exc).__name__)
         st.rerun()
 
+
+def cm_preview_row():
+    """みまもりの「むずかしい」一覧から ?cm_preview=<その記録のID> で開かれたときの問題。"""
+    import re
+    raw = str(st.query_params.get('cm_preview') or '').strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', raw):
+        return None
+    cached = st.session_state.get('cm_preview_row')
+    if isinstance(cached, dict) and cached.get('id') == raw:
+        return cached
+    row = {'id': raw, 'found': False}
+    try:
+        data = cm_request('GET', '/rest/v1/cm_watch_difficulties', params={
+            'id': 'eq.' + raw, 'source_app': 'eq.soroban',
+            'select': 'question_id,menu_id,snapshot,question_label', 'limit': '1'})
+    except Exception:
+        return row
+    if data:
+        row.update(data[0], found=True)
+    st.session_state['cm_preview_row'] = row
+    return row
+
+
+def cm_preview_question(row):
+    """記録の問題を、計算チャレンジの1問として出せる形にする。出せないものは None。"""
+    snap = row.get('snapshot') if isinstance(row.get('snapshot'), dict) else {}
+    q = snap.get('question') if isinstance(snap.get('question'), dict) else None
+    parts = str(row.get('menu_id') or '').split(':')
+    if not q:
+        return None, None
+    ok_int = lambda n: type(n) is int and 0 < n <= 10**9
+    answer, terms, ops = q.get('answer'), q.get('terms'), q.get('operators')
+    op = q.get('op') or '＋'
+    if isinstance(terms, list) and len(terms) >= 2 and all(ok_int(n) for n in terms):
+        if not (isinstance(ops, list) and len(ops) == len(terms) - 1):
+            ops = [op] * (len(terms) - 1)
+        if not all(o in ('＋', '－') for o in ops) or type(answer) is not int:
+            return None, None
+        value = terms[0]
+        for o, n in zip(ops, terms[1:]):
+            value = value + n if o == '＋' else value - n
+        if value != answer:
+            return None, None
+        question = {**q, 'a': terms[0], 'b': terms[1], 'op': '＋' if op not in ('＋', '－') else op,
+                    'terms': terms, 'operators': ops, 'answer': answer}
+        # 画面の型（計算チャレンジのモード）は、式の形に近いものを使う。
+        big = max(terms) >= 100
+        mode = ('ba5x4' if big else 'ba4x4') if all(o == '＋' for o in ops) else ('bs4x4' if not big else 'bs5x4') if all(o == '－' for o in ops) else 'a1'
+    elif ok_int(q.get('a')) and ok_int(q.get('b')) and op in ('＋', '－', '×', '÷') and type(answer) is int:
+        a, b = q['a'], q['b']
+        if {'＋': a + b, '－': a - b, '×': a * b, '÷': a // b if a % b == 0 else None}[op] != answer:
+            return None, None
+        question = {'a': a, 'b': b, 'op': op, 'answer': answer}
+        mode = {'＋': 'ba5' if max(a, b) >= 100 else 'ba4', '－': 'bs5' if max(a, b) >= 100 else 'bs4', '×': 'mm1', '÷': 'md1'}[op]
+    else:
+        return None, None
+    if len(parts) == 3 and parts[:2] == ['soroban', 'calculation']:
+        mode = parts[2]
+    question['isWeakness'] = False
+    return question, mode
+
+
+_cm_preview = cm_preview_row()
+if _cm_preview:
+    # 確認モード：学習者の確認・履歴・記録を行わず、1問だけ解く。画面からの保存の依頼はすべて受け付けない。
+    _question, _mode = cm_preview_question(_cm_preview) if _cm_preview.get('found') else (None, None)
+    stamp_component(PACKED_HTML, BGM_JSON, VERSION_JSON, KUKU_GOLD_MEDAL_URI, KUKU_SILVER_MEDAL_URI, KUKU_BRONZE_MEDAL_URI)(
+        hub_speech_speed=None, graduation_result=None, stamp_result=None, stamp_profile_id='',
+        plan_launch=None, link_status='not_linked', identity_ready=True, bgm_urls={}, startup_timings={},
+        preview_question={'id': _cm_preview['id'], 'found': bool(_cm_preview.get('found')), 'question': _question,
+                          'mode': _mode, 'label': str(_cm_preview.get('question_label') or '')[:200]},
+        key='soroban_stamp_board_preview', default=None)
+    st.stop()
 
 cm_capture_plan_ticket(st.session_state)
 _plan_assignment=cm_verified_plan_assignment(st.session_state,stamp_profile_id(),'soroban',
