@@ -183,6 +183,34 @@ if(window.CM_PREVIEW){(function(){
 SOROBAN_PREVIEW_ANCHOR = "return examOriginalHome(...args)};\n\n})();"
 
 
+SOROBAN_EXAM_LOCK_EDITS = [
+    ("function examRecords(){return safeRead(examKey('records'),[]).filter(r=>r&&r.status==='completed')}",
+     "function examRecords(){return safeRead(examKey('records'),[]).filter(r=>r&&r.status==='completed')}\n"
+     "let examServerRank=0;\n"
+     "function examPassedRank(){return Math.max(examServerRank,0,...examRecords().filter(r=>r.passed).map(r=>Number(r.rank)||0))}\n"
+     "function examUnlocked(key){const g=SOROBAN_EXAM_GRADES.find(x=>x.key===key);return !!g&&g.rank<=examPassedRank()+1}\n"
+     "function examPrevLabel(key){const g=SOROBAN_EXAM_GRADES.find(x=>x.key===key);return (SOROBAN_EXAM_GRADES.find(x=>x.rank===g.rank-1)||{}).label||''}"),
+    ("return `<button class=\"exam-grade\" data-exam-grade=\"${g.key}\"><strong>${g.label}</strong>",
+     "if(!examUnlocked(g.key))return `<button class=\"exam-grade\" disabled aria-disabled=\"true\"><strong>🔒 ${g.label}</strong><small>${examPrevLabel(g.key)}に合格すると挑戦できます</small></button>`;"
+     "return `<button class=\"exam-grade\" data-exam-grade=\"${g.key}\"><strong>${g.label}</strong>"),
+    ("<p class=\"exam-note\">日商・日珠連の公開見本を取り込んだ練習テストです。</p>",
+     "<p class=\"exam-note\">日商・日珠連の公開見本を取り込んだ練習テストです。10級から順に、合格すると次の級に挑戦できます。</p>"),
+    ("function examStart(key){const spec=examSpec(key);",
+     "function examStart(key){if(!examUnlocked(key)){examRenderMenu();return}const spec=examSpec(key);"),
+    ("window.addEventListener('message',e=>{if(e.source===parent&&e.data?.type==='streamlit:render')setTimeout(examUpdateHome,0)});",
+     "window.addEventListener('message',e=>{if(e.source===parent&&e.data?.type==='streamlit:render'){const r=Number(e.data.args?.exam_passed_rank)||0;"
+     "if(r!==examServerRank){examServerRank=r;if(!examHost.classList.contains('hidden')&&examHost.querySelector('.exam-grade-grid'))examRenderMenu()}setTimeout(examUpdateHome,0)}});"),
+]
+
+
+def _soroban_exam_lock_frontend(frontend):
+    """そろばん検定チャレンジ：ひとつ下の級に合格するまで、上の級には挑戦できない。"""
+    for old, new in SOROBAN_EXAM_LOCK_EDITS:
+        assert frontend.count(old) == 1, old[:60]
+        frontend = frontend.replace(old, new, 1)
+    return frontend
+
+
 def _soroban_preview_frontend(frontend):
     """みまもりの「むずかしい」一覧から開いた1問を、記録せずに解ける確認モード。"""
     head = '<meta charset="utf-8">'
@@ -215,6 +243,7 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     )
     frontend = _soroban_interval_merge_frontend(frontend)
     frontend = _mic_raw_frontend(frontend)
+    frontend = _soroban_exam_lock_frontend(frontend)
     frontend = _soroban_preview_frontend(frontend)
     digest=hashlib.sha256(frontend.encode('utf-8')).hexdigest()[:16]
     folder=Path(tempfile.gettempdir())/('soroban_stamp_component_'+digest)
@@ -350,6 +379,31 @@ def cm_resolve_identity(token,consume=False):
 
 def stamp_profile_id():
     return st.session_state.get('cm_verified_profile','')
+
+
+EXAM_LABEL_RANKS = {g['label']: g['rank'] for g in EXAM_GRADES}
+
+
+def cm_exam_passed_rank(profile):
+    """合格した検定の最高の級（rank）。合格の記録は金のスタンプだけ。端末の記録が消えても続きから挑戦できるようにする。"""
+    if not profile:
+        return 0
+    cache = st.session_state.get('cm_exam_passed_rank')
+    if cache and cache[0] == profile:
+        return cache[1]
+    try:
+        rows = cm_request('GET', '/rest/v1/chokomana_stamps', params={
+            'profile_id': 'eq.' + profile, 'source_app': 'eq.soroban', 'category_key': 'eq.exam',
+            'grade': 'eq.gold', 'select': 'category_label', 'limit': '200'}) or []
+    except Exception:
+        return 0  # 取得できないときは端末の記録だけで判定し、次の実行で再取得する。
+    best = 0
+    for row in rows:
+        m = __import__('re').search(r'・(準?\d+級)（', str(row.get('category_label') or ''))
+        if m:
+            best = max(best, EXAM_LABEL_RANKS.get(m.group(1), 0))
+    st.session_state['cm_exam_passed_rank'] = (profile, best)
+    return best
 
 
 def cm_exam_expected(snapshot, question_id=None):
@@ -714,6 +768,7 @@ def process_soroban_stamp_event(event):
             menu=next((m for m in CHOKOMANA_MENUS if m['menu_id']==raw.get('menu_id')),None)
             if raw.get('status')=='completed' and menu and menu['mode_kind']=='challenge':
                 record=cm_validate_record(raw,profile)
+                if record['category_key']=='exam':st.session_state.pop('cm_exam_passed_rank',None)
                 if record['category_key']!='exam' or record.get('exam_passed'):
                     cm_request('POST','/rest/v1/chokomana_stamps',cm_stamp_row(record,raw.get('grade')),
                         {'on_conflict':'profile_id,source_app,attempt_id'},'resolution=ignore-duplicates,return=minimal')
@@ -1001,6 +1056,7 @@ _startup_timings.update(run_id=str(_startup_time.time_ns()),bgm_status=st.sessio
 stamp_result=st.session_state.get('soroban_stamp_result')
 event=_component(hub_speech_speed=st.query_params.get('cm_speech_speed'),graduation_result=(st.session_state.get('cm_graduation_result') if (st.session_state.get('cm_graduation_result') or {}).get('profile_id')==stamp_profile_id() else None),stamp_result=stamp_result,stamp_profile_id=stamp_profile_id(),
     plan_launch=_plan_assignment,
+    exam_passed_rank=cm_exam_passed_rank(stamp_profile_id()),
     link_status=st.session_state.get('cm_link_status','not_linked'),
     identity_ready=st.session_state.get('startup_identity_ready',False),
     bgm_urls=st.session_state.get('startup_bgm_urls',{}),startup_timings=_startup_timings,
