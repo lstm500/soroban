@@ -220,6 +220,43 @@ def _soroban_preview_frontend(frontend):
     return frontend.replace(SOROBAN_PREVIEW_ANCHOR, "return examOriginalHome(...args)};\n" + SOROBAN_PREVIEW_JS + "\n})();", 1)
 
 
+# 出題の優先（2026-12-17、ちょこまな共通）：
+# ・九九（ランダム10問・30問）と補数：①答えた記録のない式と前回まちがえた式（その中はランダム）→②正解したことはあるが正解率80%未満の式（低い順）
+#   →③しばらく出ていない式（最後に出た日が古い順）。九九の1の段〜9の段（順番・逆順）も、この順でいちばん優先の高い式がある段をえらぶ。
+# ・計算のチャレンジ（その場で作る問題）：1〜5問目の準備運動はそのまま。6問目からは毎問、まだ克服していない苦手（まちがえた問題）を優先する。
+SOROBAN_PRIORITY_JS = r"""
+function cmSorobanFacts(kind){try{const v=JSON.parse(localStorage.getItem('soroban_priority_facts_v2:'+kind)||'{}');return v&&typeof v==='object'?v:{}}catch(e){return {}}}
+function cmSorobanSave(kind,facts){try{localStorage.setItem('soroban_priority_facts_v2:'+kind,JSON.stringify(facts))}catch(e){}}
+function cmSorobanKey(q){return [q.a,q.op||'×',q.b].join('|')}
+function cmSorobanMark(kind,q,ok){if(!q)return;const facts=cmSorobanFacts(kind),k=cmSorobanKey(q),o=facts[k]||{n:0,c:0};facts[k]={n:o.n+1,c:o.c+(ok?1:0),last:ok,t:Date.now()};cmSorobanSave(kind,facts)}
+function cmSorobanMarkWrong(kind,q){if(!q)return;const facts=cmSorobanFacts(kind),k=cmSorobanKey(q),o=facts[k];if(!o||o.last===false)return;facts[k]={...o,c:Math.max(0,o.c-1),last:false};cmSorobanSave(kind,facts)}
+function cmSorobanRank(facts,q){const f=facts[cmSorobanKey(q)];if(!f||f.last===false)return [0,Math.random()];if(f.n&&f.c/f.n<0.8)return [1,f.c/f.n];return [2,f.t||0]}
+function cmSorobanPriorityFirst(kind,list){const facts=cmSorobanFacts(kind);return list.map(q=>[cmSorobanRank(facts,q),q]).sort((a,b)=>a[0][0]-b[0][0]||a[0][1]-b[0][1]).map(x=>x[1])}
+function cmSorobanDan(){const facts=cmSorobanFacts('kuku');const best=d=>Array.from({length:10},(_,i)=>cmSorobanRank(facts,{a:d,op:'×',b:i+1})).sort((x,y)=>x[0]-y[0]||x[1]-y[1])[0];return [1,2,3,4,5,6,7,8,9].map(d=>[best(d),d]).sort((x,y)=>x[0][0]-y[0][0]||x[0][1]-y[0][1])[0][1]}
+"""
+SOROBAN_PRIORITY_PATCHES = [
+    ('const WEAKNESS_SLOTS = new Set([5, 6, 8, 9, 11]);',
+     'const WEAKNESS_SLOTS = new Set([5, 6, 7, 8, 9, 10, 11]);' + SOROBAN_PRIORITY_JS),
+    ('const shuffled = shuffleKuku(all);\n    if (level === 3) return shuffled.slice(0, 10);\n    if (level === 4) return shuffled.slice(0, 30);',
+     'const shuffled = level === 5 ? shuffleKuku(all) : cmSorobanPriorityFirst("kuku", shuffleKuku(all));\n    if (level === 3) return shuffleKuku(shuffled.slice(0, 10));\n    if (level === 4) return shuffleKuku(shuffled.slice(0, 30));'),
+    ('const dan = randomInt(1, 9);',
+     'const dan = cmSorobanDan();'),
+    ('const question = kukuQuestions[kukuQuestionIndex]; const ok = user === question.answer;',
+     'const question = kukuQuestions[kukuQuestionIndex]; const ok = user === question.answer; cmSorobanMark("kuku", {a:question.a, op:"×", b:question.b}, ok);'),
+    ('const pool = shuffleKuku(hosuPool(op, level));',
+     'const pool = cmSorobanPriorityFirst("hosu", shuffleKuku(hosuPool(op, level)));'),
+    ('learningQuestion(hosuStampAttempt,hosu.index,hosu.questions[hosu.index],"complement_steps");',
+     'learningQuestion(hosuStampAttempt,hosu.index,hosu.questions[hosu.index],"complement_steps");cmSorobanMark("hosu",hosu.questions[hosu.index],true);'),
+]
+
+def _soroban_priority_frontend(frontend):
+    for before, after in SOROBAN_PRIORITY_PATCHES:
+        assert frontend.count(before) == 1, before[:60]
+        frontend = frontend.replace(before, after, 1)
+    wrong = 'hosu.questionWrong = true;'
+    assert frontend.count(wrong) == 2
+    return frontend.replace(wrong, 'cmSorobanMarkWrong("hosu",hosu.questions[hosu.index]);' + wrong)
+
 @st.cache_resource(max_entries=2)
 def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, kuku_silver_medal_uri, kuku_bronze_medal_uri):
     frontend = __import__('zlib').decompress(__import__('base64').b64decode(packed_html)).decode('utf-8')
@@ -245,6 +282,7 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     frontend = _mic_raw_frontend(frontend)
     frontend = _soroban_exam_lock_frontend(frontend)
     frontend = _soroban_preview_frontend(frontend)
+    frontend = _soroban_priority_frontend(frontend)
     digest=hashlib.sha256(frontend.encode('utf-8')).hexdigest()[:16]
     folder=Path(tempfile.gettempdir())/('soroban_stamp_component_'+digest)
     folder.mkdir(parents=True,exist_ok=True)
