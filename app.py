@@ -1020,6 +1020,11 @@ def cm_preview_row():
         data = cm_request('GET', '/rest/v1/cm_watch_difficulties', params={
             'id': 'eq.' + raw, 'source_app': 'eq.soroban',
             'select': 'question_id,menu_id,snapshot,question_label', 'limit': '1'})
+        if not data:
+            # みまもりの「親と学習しようリスト」（週次レポートから作った問題）から開いたとき。
+            data = cm_request('GET', '/rest/v1/cm_parent_study', params={
+                'id': 'eq.' + raw, 'source_app': 'eq.soroban',
+                'select': 'question_id,menu_id,snapshot,question_label', 'limit': '1'})
     except Exception:
         return row
     if data:
