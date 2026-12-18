@@ -255,7 +255,11 @@ def _soroban_priority_frontend(frontend):
         frontend = frontend.replace(before, after, 1)
     wrong = 'hosu.questionWrong = true;'
     assert frontend.count(wrong) == 2
-    return frontend.replace(wrong, 'cmSorobanMarkWrong("hosu",hosu.questions[hosu.index]);' + wrong)
+    frontend = frontend.replace(wrong, 'cmSorobanMarkWrong("hosu",hosu.questions[hosu.index]);' + wrong)
+    # 2026-12-18：「学ぶ」の確認クイズは、選択肢の並びを出すたびにランダムにする（答えの位置を覚えて当てられないように）。
+    quiz = 'lesson.quiz.options.forEach('
+    assert frontend.count(quiz) == 1
+    return frontend.replace(quiz, '(function(a){a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a})(lesson.quiz.options).forEach(', 1)
 
 @st.cache_resource(max_entries=2)
 def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, kuku_silver_medal_uri, kuku_bronze_medal_uri):
