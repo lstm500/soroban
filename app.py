@@ -261,6 +261,57 @@ def _soroban_priority_frontend(frontend):
     assert frontend.count(quiz) == 1
     return frontend.replace(quiz, '(function(a){a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a})(lesson.quiz.options).forEach(', 1)
 
+def _cm_publish_page(frontend, folder, static_args=None):
+    """画面を folder に書き出す。変わらない大きな部分は別ファイルにして、ブラウザに覚えさせる（2026-12-22）。
+
+    index.html は Streamlit がキャッシュさせないので、中のプログラムは中身から名前を付けた .js に分ける。
+    static_args（教材など、いつも同じ引数）は、再描画のたびに送り直さず、画面側で受け取った引数に足す。
+    辞書どうしで名前が重なる引数は、毎回送る中身のほうを優先して1段だけ合わせる。
+    """
+    import os
+    folder = Path(folder)
+    retry = ("onerror=\"try{const k='cm_asset_retry',t=Date.now();if(t-(+sessionStorage.getItem(k)||0)>20000)"
+             "{sessionStorage.setItem(k,t);location.reload()}}catch(e){}\"")
+
+    def script(name, content):
+        raw = content.encode('utf-8')
+        target = folder / f"{name}-{hashlib.sha256(raw).hexdigest()[:16]}.js"
+        if not target.exists() or target.stat().st_size != len(raw):
+            part = target.with_name(target.name + '.' + os.urandom(4).hex())
+            part.write_bytes(raw)
+            part.replace(target)
+        return f'<script charset="utf-8" src="{target.name}" {retry}></script>'
+
+    parts, position, first = [], 0, None
+    while (start := frontend.find('<script', position)) >= 0:
+        opened = frontend.index('>', start) + 1
+        closed = frontend.index('</script>', opened)
+        if first is None:
+            first = len(parts) + 1
+        parts.append(frontend[position:start])
+        body = frontend[opened:closed]
+        end = closed + len('</script>')
+        plain = frontend[start:opened] == '<script>' and len(body) > 50000
+        parts.append(script('app', body) if plain else frontend[start:end])
+        position = end
+    parts.append(frontend[position:])
+    if static_args:
+        text = json.dumps(static_args, ensure_ascii=False, separators=(',', ':'))
+        for before, after in (('\\', '\\\\'), ("'", "\\'"), ('\u2028', '\\u2028'), ('\u2029', '\\u2029')):
+            text = text.replace(before, after)
+        # いちばん先に登録するので、画面のプログラムが受け取る前に足し終わる。毎回新しい写しを渡す。
+        parts.insert(first, script('static', "(()=>{const text='" + text + """';
+addEventListener('message',event=>{
+ if(event.source!==parent||event.data?.type!=='streamlit:render'||!event.data.args)return;
+ const args=event.data.args,fixed=JSON.parse(text),plain=v=>v&&typeof v==='object'&&!Array.isArray(v);
+ for(const key in fixed)args[key]=plain(fixed[key])&&plain(args[key])?{...fixed[key],...args[key]}:fixed[key];
+});
+})();"""))
+    part = folder / ('index.html.' + os.urandom(4).hex())
+    part.write_text(''.join(parts), encoding='utf-8')
+    part.replace(folder / 'index.html')
+
+
 @st.cache_resource(max_entries=2)
 def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, kuku_silver_medal_uri, kuku_bronze_medal_uri):
     frontend = __import__('zlib').decompress(__import__('base64').b64decode(packed_html)).decode('utf-8')
@@ -287,10 +338,10 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     frontend = _soroban_exam_lock_frontend(frontend)
     frontend = _soroban_preview_frontend(frontend)
     frontend = _soroban_priority_frontend(frontend)
-    digest=hashlib.sha256(frontend.encode('utf-8')).hexdigest()[:16]
+    digest=hashlib.sha256(('split-v1'+frontend).encode('utf-8')).hexdigest()[:16]
     folder=Path(tempfile.gettempdir())/('soroban_stamp_component_'+digest)
     folder.mkdir(parents=True,exist_ok=True)
-    (folder/'index.html').write_text(frontend,encoding='utf-8')
+    _cm_publish_page(frontend,folder)
     return components.declare_component('soroban_stamp_'+digest,path=str(folder))
 
 
