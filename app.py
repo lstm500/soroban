@@ -312,6 +312,29 @@ addEventListener('message',event=>{
     part.replace(folder / 'index.html')
 
 
+def _stamp_dismiss_frontend(frontend):
+    """みまもりから届いた応援スタンプ：押したら消す（この端末で覚える）。「全体」あては送ってから1日で自動的に消す。
+
+    受け取り（メダル・メッセージ）は本体の通知で行うので、ここで消しても受け取りには影響しない。
+    """
+    patches = [
+        (" function stampStrip(){",
+         """ const STAMP_GONE_KEY='cm_stamp_dismissed_v1',STAMP_GENERAL_MS=86400000,stampGoneNow=new Set();
+ function stampGoneIds(){try{const v=JSON.parse(localStorage.getItem(STAMP_GONE_KEY));return Array.isArray(v)?v:[]}catch{return []}}
+ function stampGone(r){return stampGoneNow.has(r.id)||stampGoneIds().includes(r.id)||(r.target_type==='general'&&Date.now()-Date.parse(r.created_at)>STAMP_GENERAL_MS)}
+ function stampDismiss(id){stampGoneNow.add(id);try{localStorage.setItem(STAMP_GONE_KEY,JSON.stringify([...stampGoneIds().filter(x=>x!==id),id].slice(-200)))}catch{}}
+ function stampStrip(){"""),
+        ("const applicable=rows.filter(r=>r.target_type==='general'||", "const applicable=rows.filter(r=>!stampGone(r)).filter(r=>r.target_type==='general'||"),
+        ("if(!applicable.length){old?.remove();return}", "if(!applicable.length){if(old){old.remove();a.resize?.()}return}"),
+        ("b.setAttribute('aria-label',d.label+'・送信者を確認')", "b.setAttribute('aria-label',d.label+'・送信者を確認して消す')"),
+        ("b.onclick=()=>cmShowSupporter(actor.name);", "b.onclick=()=>{stampDismiss(r.id);stampStrip();cmShowSupporter(actor.name)};"),
+    ]
+    for before, after in patches:
+        assert frontend.count(before) == 1, before
+        frontend = frontend.replace(before, after, 1)
+    return frontend
+
+
 @st.cache_resource(max_entries=2)
 def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, kuku_silver_medal_uri, kuku_bronze_medal_uri):
     frontend = __import__('zlib').decompress(__import__('base64').b64decode(packed_html)).decode('utf-8')
@@ -338,6 +361,7 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     frontend = _soroban_exam_lock_frontend(frontend)
     frontend = _soroban_preview_frontend(frontend)
     frontend = _soroban_priority_frontend(frontend)
+    frontend = _stamp_dismiss_frontend(frontend)
     digest=hashlib.sha256(('split-v1'+frontend).encode('utf-8')).hexdigest()[:16]
     folder=Path(tempfile.gettempdir())/('soroban_stamp_component_'+digest)
     folder.mkdir(parents=True,exist_ok=True)
