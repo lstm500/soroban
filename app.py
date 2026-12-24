@@ -1,4 +1,4 @@
-# VERSION: CLEAN-V184-NEBARI-KIN-SWAP
+# VERSION: CLEAN-V185-CLOUD-TTS
 
 CHOKOMANA_SETUP_SQL = "begin;\ncreate or replace function public.chokomana_append_soroban_events_v1(p_device_hash text,p_events jsonb)\nreturns jsonb language plpgsql security invoker set search_path='' as $$\ndeclare v_profile text;v jsonb;r public.chokomana_learning_events;stored jsonb;original jsonb;ids jsonb:='[]';constraint_name text;\nbegin\n if p_device_hash !~ '^[a-f0-9]{64}$' then raise exception 'invalid device proof';end if;\n select profile_id::text into v_profile from public.chokomana_device_links where device_hash=p_device_hash and source_app='soroban';\n if v_profile is null then raise exception 'unverified profile' using errcode='42501';end if;\n if jsonb_typeof(p_events)<>'array' or jsonb_array_length(p_events)>100 or pg_column_size(p_events)>1048576 then raise exception 'invalid_batch';end if;\n for v in select value from jsonb_array_elements(p_events) loop\n  if v->>'profile_id' is distinct from v_profile or v->>'source_app' is distinct from 'soroban' then raise exception 'event owner mismatch' using errcode='42501';end if;\n  if (v->>'schema_version')::int<>1 or coalesce(v->>'event_hash','') !~ '^[a-f0-9]{64}$' then raise exception 'invalid schema or hash';end if;\n  r:=jsonb_populate_record(null::public.chokomana_learning_events,v);r.received_at:=now();\n  original:=to_jsonb(r)-'received_at';\n  select to_jsonb(e)-'received_at' into stored from public.chokomana_learning_events e where e.event_id=r.event_id;\n  if stored is not null then\n   if stored is distinct from original and not coalesce((\n     stored->>'event_type'='record_corrected' and stored->'payload'->>'correction_type'='duplicate_time_interval'\n     and stored->'payload'->'original_event'=original\n   ),false) then raise exception 'event_id_content_conflict' using errcode='23505';end if;\n  else\n   begin\n    insert into public.chokomana_learning_events select r.* on conflict(event_id) do nothing;\n   exception when unique_violation then\n    get stacked diagnostics constraint_name=CONSTRAINT_NAME;\n    if constraint_name<>'cm_event_time_bounds' or r.event_type<>'time_interval_closed' then raise;end if;\n    -- Preserve the entire rejected observation as an append-only correction.\n    -- It is not a second learning interval and must not be added to study time.\n    r.event_type:='record_corrected';\n    r.payload:=jsonb_build_object('correction_type','duplicate_time_interval','reason','duplicate_time_bounds',\n       'original_event',original,'timing_quality','unknown','aggregate_as_time_interval',false);\n    r.event_hash:=encode(sha256(convert_to((to_jsonb(r)-'received_at'-'event_hash')::text,'UTF8')),'hex');\n    insert into public.chokomana_learning_events select r.* on conflict(event_id) do nothing;\n   end;\n   select to_jsonb(e)-'received_at' into stored from public.chokomana_learning_events e where e.event_id=r.event_id;\n   if stored is distinct from to_jsonb(r)-'received_at' then raise exception 'event_id_content_conflict' using errcode='23505';end if;\n  end if;\n  ids:=ids||jsonb_build_array(r.event_id);\n end loop;\n return jsonb_build_object('acked',ids);\nend $$;\nrevoke all on function public.chokomana_append_soroban_events_v1(text,jsonb) from public,anon,authenticated;\ngrant execute on function public.chokomana_append_soroban_events_v1(text,jsonb) to service_role;\ncommit;\n"
 CHOKOMANA_SPEC = 'ちょこまな そろばん ver.167 接続仕様・設定手順\n仕様ID chokomana.learning.v1 / schema_version=1\n対象 GitHub lstm500/soroban の app.py。取得時 HEAD cbad7f0d57db60147a773b9f83638c76c518aa2d、CLEAN-V163-STAMP-RECEIPTS。\n今回の変更: 追記型学習ログ、教材台帳、安全な既存起動チケット方式への識別接続。既存の問題・採点・音声・メダル・履歴の保存先は維持。\n最新の追加仕様に従い、共通時間の単位は整数ミリ秒。以前の依頼の「秒」を共通DBの列として併設しない。\n\n1. 配置と設定の実行順\n(1) このファイルは app.py_ver.167.py。配布物はこの単独Pythonのみ。\n    python app.py_ver.167.py --chokomana-sql > chokomana_learning_v1.sql\n    python app.py_ver.167.py --chokomana-spec > chokomana_spec.txt\n    python app.py_ver.167.py --chokomana-consumer > chokomana_consumer.py\n    python app.py_ver.167.py --chokomana-catalog > chokomana_catalog.json\n    python app.py_ver.167.py --chokomana-sample > chokomana_sample_simulated.json\n    これらのコマンドはStreamlitを起動せず、追加ライブラリを必要としない。\n(2) SQL Editor: プロジェクト kotoba_app / keewulninyoeylgflshb でSQL内容を確認して実行。\n    現在、共通台帳・イベントテーブルは作成済み。この版のSQLは不足していたそろばん専用追記RPCだけを追加する。テーブル・索引・RLS・既存テーブルのGRANTは変更しない。\n    chokomana_stamps、chocomana_state、geometry_attempts_v1、launch_tickets、device_linksは再作成・権限変更しない。\n    既存に同名で異なる構造が生じた場合は適用を止め、共通仕様との互換性を確認すること。\n    166の専用RPCは実DBへ追加済み。未連携端末の拒否を実DBで確認した。実プレイの保存成功はまだ未確認。\n(3) Streamlit Secrets: 既存 SUPABASE_URL、SUPABASE_SERVICE_ROLE_KEY をそのまま使用。\n    SUPABASE_URL は https://keewulninyoeylgflshb.supabase.co。\n    新規 CHOKOMANA_APP_URL="https://<このそろばんアプリのURL>" を設定。メニュー台帳のlaunch_url用。\n    URL未設定時は空文字を返し、直接起動可能とはしない。URLに認証情報・起動チケットを含めない。\n    CHOCOMANA_PROFILE_IDはこの版では使用しない。共有の固定プロフィールへは保存しない。\n(4) GitHubの対象ファイルを app.py にリネームして更新し、従来の方式で起動。リポジトリへのpush・デプロイは未実施。\n(5) 統合アプリから soroban 用 cm_launch チケット付きリンクで開く。普通に直接開くと、未連携でも学習・ローカル記録は続く。\n\n2. 検証済みの既存識別との対応\nDBにはchokomana_launch_tickets(ticket_hash,profile_id UUID,source_app,expires_at,used_at)と\nchokomana_device_links(device_hash,source_app,profile_id UUID)が存在する。いずれもRLS有効、service_roleのみの既存権限。\n参照した chokomana_guest_ver03 の統合アプリは匿名Authの本人IDを検証して一度限りのチケットを発行する。\n子アプリのサーバーがソース=soroban、有効期限内、未使用のチケットを条件付きPATCHで原子的に消費する。\n256bitのランダムな端末用Bearer値を、このアプリのlocalStorageの既存キー chokomana_device_identity_v1_soroban に保持。\nDBにはSHA256(\'soroban:\'+Bearer)だけを保存する。生BearerはURL・学習イベント・操作ログには入れない。\n毎回の保存でサーバーが対応表を確認し、profile_idを照合する。raw profile_idクエリは本人確認に使わない。\n無効・再利用チケットだけで別ブラウザに本人IDを渡さない。サービスキーはPythonサーバーだけで使用。\n別ドメインのlocalStorageは共有しない。共通化は起動チケットによる対応付けで行う。\n共通ID未確定のイベントはprofile_id=null、local_learner_id付きで端末に保持し、共有DBに送らない。\n後から別の子のIDが確定しても、既存の未連携履歴をその子へ自動統合しない。\n同じブラウザの子を切り替える場合、統合側がその子の検証済みIDで新しいチケットを発行する必要がある。\n参照版の統合アプリは匿名利用者をブラウザ単位で復元する方式であり、子ども選択画面を今回追加していない。\n現在の運用で同一端末の複数児を分離する方法は、子ごとに別のブラウザプロフィールを使うこと。\nブラウザ変更・データ削除・別端末では自動復元できない。統合側の元匿名セッションを復元して再起動チケットを発行する対応が必要。\n匿名Authの有効化は統合アプリ側で必要。そろばん側では新しい匿名ユーザーを勝手に作成せず、未連携を表示する。\n\n3. 共通正本と取得方法\n正本テーブル名は全アプリ共通で、今回そろばん専用の詳細履歴テーブルは作らない。\nchokomana_learning_catalog:\n  schema_version integer=1, source_app text, entry_type menu/skill/question,\n  entry_id text, content_version text, payload JSONB, published_at timestamptz(サーバー生成)。\n  PK=(source_app,entry_type,entry_id,content_version)。\n  menu/skillはauthenticatedへSELECT可。正解を含むquestion行は公開SELECT不可。\nchokomana_learning_events:\n  schema_version integer=1,event_id UUID PK,profile_id text,source_app text,\n  app_version text,content_version text,attempt_id UUID,occurrence_id UUID/null,\n  question_id text/null,segment_id UUID,sequence integer>0,occurred_at timestamptz UTC,\n  received_at timestamptz(サーバー生成),event_type text,payload JSONB。\n  UNIQUE(segment_id,sequence)。同じevent_idで異なる内容を再送するとRPCが拒否する。\n  全日時の送信形式はUTC ISO8601 Z付き。全共通時間は整数ms、未取得はnull。\n  authenticatedはprofile_id=auth.uid()::textの行だけSELECT可。anonのSELECT、クライアントの書込は不可。\n  強いサーバー権限で書く前にも端末との検証済み対応を照合する。\n保存経路: 端末の永続outbox → Streamlitコンポーネント → Python検証 → 追記RPC。\n  RPC chokomana_append_soroban_events_v1(p_device_hash text,p_events JSONB) はservice_roleだけ実行可、SECURITY INVOKER。\n統合側は自身の匿名Auth JWTと公開キーで次を取得する。\n  /rest/v1/chokomana_learning_catalog?entry_type=in.(menu,skill)&source_app=eq.soroban\n  /rest/v1/chokomana_learning_events?profile_id=eq.<本人UUID>&source_app=eq.soroban&order=segment_id,sequence\n  /rest/v1/chokomana_stamps?profile_id=eq.<本人UUID>&source_app=eq.soroban\n  大量履歴はevent_idを保ったままページングする。RLSをservice_roleで代用して全件配布しない。\n統合側の現行参照版はスタンプの取得・読み上げまで。台帳・イベントの取得・集計・計画生成は未実装で今回の対象外。\nsource_app=\'soroban\'固定。ファイル名app.pyは識別子ではない。\n\n4. 教材と技能の対応\n教材版 soroban-material-167: 167ではbs2x4の開始数を10〜99へ変更。その他の出題・採点定義は従来どおり。アプリ版は164。\n台帳は既存の計算25、補数6、九九5、暗算3、珠の動きの学習18、段別読み上げ9の合計66メニュー。\n固定教材・技能の詳細な対応は --chokomana-catalog で出力する。\n計算: soroban:calculation:<ba1..ba5x4,bs1..bs5x4,mm1..mm3,md1..md3,a1..a3>\n  技能 soroban:add/sub/mul/div。上級の複合問題は式の演算に対応する複数タグを保持。\n  補習・苦手克服は既存メニューとassignment_contextから mode=drill/review、trigger=remedialで区別。\n補数: soroban:hosu:add|sub:1|2|3。\n  大問の技能はcomplement:add/sub、complement:5/10。substep_idで段階を分離。\n  5/10判断、補数回答、再回答、答えを示した操作案内、任意解説、できたの確認を別イベントにする。\n  できたは申告であり、手元の珠を実測した証拠ではない。\n九九: soroban:kuku:1..5、段別技能 soroban:kuku:1..9 と掛け算タグ。\n暗算: soroban:anzan:1..3、数列・項数・桁数・提示間隔・声入力設定を保持。\n珠の動き: soroban:tutorial:<既存lesson.id>、worked_example後の選択回答として記録。\n読み上げ: soroban:kuku:read:1..9。mode=reading_aloud、回答・正誤なし。スタンプは発行しない。\n技能ラベルやクリック数だけで習得判定をしない。複合問題の誤答原因を個別技能へ断定しない。\n難易度順位はprogression_group_id内のみで比較。対象年齢・未確認の前提技能はnull。\n各メニューの時間はprovisionalで算定式を明記。実測値のように扱わない。\nlaunch_urlからメニューを直接指定する新しい起動方式は追加しない。supports_direct_launch=false、選択手順を返す。\n生成問題は式・数値・演算順を正規化したquestion_id。別数値と同一式の再出題を区別。\n問題の教材スナップショットと正解台帳はサーバー用。固定の全生成問題を事前列挙せず、出題時に台帳へ追記。\n既存の過去履歴200件などは維持し、精密な新ログへ捏造変換しない。\n163版の途中再開データだけは元attempt_idを維持し、legacy_importで旧形式・欠損を明示する。\n完了済み過去履歴や旧未連携スタンプキューを別の子に自動ひも付けしない。既存スタンプを重複発行しない。\n\n5. イベント・時間・同期\n各大問の出題枠はoccurrence_id、補数の段階はsubstep_id、各提出はresponse_id。\n初回のresponse_submittedを後の正解で更新しない。同じ枠の入力し直しは同じoccurrence_id。\n新しいチャレンジのattempt_idは新UUID。再開時は同じID、新segment_id、sequenceはそのsegmentで単調増加。\n回答拒否の空欄はイベント上も誤答にしない。わからない・skipのUIは元アプリにないので追加しない。\n対応するresponse_status列挙値は受理するが、操作されていない事実を捏造しない。\n九九の自動時間切れはtimed_out、明示的移動はabandoned、突然閉じた場合はpauseまでで終了不明。\n最終結果だけで内面の理解・理由・実際の珠操作は判定しない。親の助力は未観測なのでnull。\n時間はperformance.nowで区切り、絶対時刻を区間に併記。入力前の思考、読み上げ、解説も実学習に含む。\n非表示・明示休憩・操作不能な待機は除外。無操作を理由に除外しない。\n非同期のログ送信中もアプリで学習可能なので、その通信をblocking_waitとして除外しない。\n問題提示までの分類できない待機、再読み込みの隙間、時計変更はunknown扱い。実測0と混ぜない。\n5秒ごとの安全な区切り、表示切替、回答、ヒント、非表示、pagehideで端末へ保存。\n他タブが同じ実施を持つ場合は端末leaseで所有者を識別し、非所有者は時間を加算しない。\n他アプリ・他タブも含む計画用時間は、profile_idごとの有効な絶対区間の和集合から算出する。\nattemptの合計や再送数を単純加算しない。日本時間0時で区間を分割する。\nブラウザの強制終了やOS停止で最後のチェックポイント以降を取得できないことがある。欠損を0としない。\n時計ずれの絶対時刻、物理そろばんの操作、画面外の保護者の支援は測定できない。\n送信は最大50イベント・約200KBの小バッチ。30秒の定期送信と区切り時。失敗時は待ち時間を増やし最大5分。\n同じevent_id、attempt_idで再送し、サーバーがACKしたイベントのみoutboxから削除。\nスタンプだけ失敗した場合、ACK済みのイベントを再発行せず、同じattempt_idでスタンプを再送。\noutboxはlocalStorage。未送信件数で切り捨てない。保存容量不足時は設定の接続状態欄に保存できない旨を表示。\nブラウザデータ削除、端末故障、保存拒否時の終了では未送信分を失う可能性がある。\nACK済みの正本はSupabase。端末の出力用キャッシュは最新実施と未送信分、ACKのIDのみ保持し、履歴本体を全件二重保存しない。\n設定不足・通信失敗でも学習を止めない。未連携・未送信を成功と表示しない。\nサービスキー、端末Bearer、認識候補全文、音声、動画、UI速度ログを学習イベントへ混ぜない。\n\n6. 集計定義・実データ出力\n同梱のconsumer参照実装 summarize(events,catalog) は計画や能力評価を行わない。\n初回正答率: 出題枠×小段階の最初のanswered/automatic/is_correct非nullのみ。\n自力初回: 上記から回答前に記録されたhint/解説/答え/見本ありを除外。記録されていない親の助力まで否定しない。\n支援後正解、再回答正解、skip/dont_know/timed_out、除外理由と対象件数を別々に返す。\n共通条件=本人×アプリ×技能×教材版×進級系列×難易度×評価方式×mode×入力・音声等の設定。\n初回正答率と生涯初見は別。生涯履歴が保証されないため生涯初見正答率はnull。\n技能の利用可能分母は台帳available_skill_ids、接触/回答の技能IDを返す。習得とは判定しない。\n後日の同一問題の成績・間隔、異なるquestion_idの成功数・日付・根拠イベントを返し、保持・転用の候補を再計算できる。\nメニュー×難易度×設定別に、有効な完了履歴の直近10件の中央値を計算。3件未満は measured_estimate_ms=null。\n観測中央値と仮設定は分離し、サンプル件数・品質・教材版を保持。再開欠損・時計ずれ・終了不明は目安時間の算定から除外。\n「できた」操作回数を能力点数に換算しない。理解済み・得意・苦手の断定やAI判定を追加しない。\n実データ出力: 学習アプリのiframeの開発者コンソールで window.__chokomanaExportSession() を実行。\n最新の実施1回を共通形式JSONでダウンロードする。引数に保存済みattempt_idも指定可（端末キャッシュ範囲内）。\n設定画面の「学習ログを出力」でも同じJSONを保存できる。既存のUI応答速度ログや動画ログとは別ファイル。\n--chokomana-sample は実際のJS処理を模擬入力で動かした試験例。test_fixture=trueであり、子どもの実履歴ではなく本番へ送信しない。\n\n7. 確認範囲\n模擬: 実際の埋め込みJSで通常25モードの共通開始処理、九九全5レベル、補数、暗算、再開・途中終了、珠の動きと読み上げ。\n  通常計算は代表モードba1で出題・採点・履歴・完了を実行。25モード全問を別々に回帰したという意味ではない。\n  補数の小問・解説、初回誤答→ヒント→再回答、端末保存失敗、未連携・別学習者、pagehide再開を確認。\n  時間試験の期待値: 実学習8000ms、非表示3000ms、明示休憩2000ms。JST跨ぎは前日5000ms・翌日3000ms。\n  イベント重複・逆順、同一ID異内容の拒否、初回成績不変、直近10件・3件未満の中央値、区間和集合を確認。\nローカルPGlite(PostgreSQL互換実行環境): SQL構文、追記RPC、RLS本人/別人、書込権限、正解台帳の非公開を確認。\nSupabase: 現在のテーブル・event_hash列・一意制約・権限を確認。そろばん用RPCを追加し、未検証端末の拒否を実DB確認。実プレイ由来のData API実保存は未確認。\n実ブラウザ/実機のマイク、実音声、実デプロイ環境での処理時間・UI表示は未確認。模擬音声APIによる回帰と区別する。\n他アプリ、統合側の詳細ログ読取・集計UI・今日やるリストは変更していない。\n\n166修正: 通常の次問表示をpage_reload再開として記録していた不具合を修正。segmentが変わった実再開時だけ記録する。catalogは既存INSERT/SELECT権限で動く重複無視とし、サーバーでevent_hash(SHA256)を付加する。\n実確認: app.pyを166へ更新→ちょこまなから起動→設定が接続済みであることを確認→通常チャレンジを1回完了→このチャットへ完了を知らせる。意図的な誤答を子どもの実成績へ混ぜない。\n'
@@ -32,7 +32,7 @@ st.set_page_config(
     layout="wide",
 )
 
-APP_VERSION = 'CLEAN-V184-NEBARI-KIN-SWAP'
+APP_VERSION = 'CLEAN-V185-CLOUD-TTS'
 BUCKET_NAME = "music"
 SIGNED_URL_EXPIRES_IN = 3600
 
@@ -335,6 +335,241 @@ def _stamp_dismiss_frontend(frontend):
     return frontend
 
 
+# ── 読み上げの音声（2026-12-24、ちょこまな共通） ──────────────────────────────
+# 端末の合成音声はアプリからイントネーションを指定できず、読みや高低がくずれることがある。
+# そこで、読み上げをクラウドの日本語音声（Azure AI Speech。Supabase の Edge Function「chokomana-tts」経由）で行う。
+# ・画面側は speechSynthesis.speak / cancel を包むだけなので、各画面の読み上げ処理（カラオケ表示・速度・聞き終わりの判定）はそのまま動く。
+# ・一度作った音声は Supabase に保存して使い回す（同じ文は2回目から通信1回・Azure の文字数は増えない）。
+# ・音声が取れないとき（未設定・通信失敗・月の上限）は、これまでどおり端末の音声で読む。
+# ・Azure のキーは Supabase 側だけに置く。ここで画面に渡すのは、日替わりの合言葉（キーそのものではない）だけ。
+CM_CLOUD_TTS_JS = r"""/* ちょこまな共通：読み上げをクラウドの日本語音声（Azure、Supabase の chokomana-tts 経由）に切り替える。
+   既存の speechSynthesis.speak / cancel をそのまま包むので、各アプリの読み上げ処理は変えない。
+   音声が取れないとき（未設定・通信失敗・上限）は、これまでどおり端末の音声で読む。 v1 */
+(()=>{
+ if(window.cmCloudTts)return;
+ const api=window.cmCloudTts={active:false,maxWait:2200,prefetch(){},configure(){}};
+ const synth=window.speechSynthesis;
+ if(!synth||typeof SpeechSynthesisUtterance==='undefined'||typeof fetch!=='function'||typeof Audio==='undefined')return;
+ const proto=Object.getPrototypeOf(synth);
+ const native={speak:synth.speak.bind(synth),cancel:synth.cancel.bind(synth),pause:synth.pause.bind(synth),resume:synth.resume.bind(synth)};
+ const nativeFlag=name=>{try{return !!Object.getOwnPropertyDescriptor(proto,name).get.call(synth)}catch(e){return false}};
+ let cfg=null,info=null,pingAt=0,pinging=null,failures=0,retryAt=0;
+ let queue=[],current=null,serial=0,audio=null;
+ const clips=new Map();
+ const clean=t=>String(t??'').normalize('NFC').replace(/[\u0000-\u001f\u007f]/g,' ').replace(/\s+/g,' ').trim();
+ const usable=t=>!!t&&!!info&&t.length<=(info.max||600)&&/[\p{L}\p{N}]/u.test(t);
+ const japanese=u=>u.lang?/^ja/i.test(u.lang):/[\u3040-\u30ff\u4e00-\u9fff]/.test(u.text||'');
+ const clamp=(v,lo,hi)=>Math.min(hi,Math.max(lo,Number.isFinite(+v)?+v:1));
+ function setActive(){api.active=!!(cfg&&info&&info.enabled&&Date.now()>=retryAt)}
+ function ping(force){
+  if(!cfg||pinging)return pinging;
+  if(!force&&info&&Date.now()-pingAt<(info.enabled?1800000:120000))return null;
+  pingAt=Date.now();
+  pinging=fetch(cfg.url,{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{if(j&&typeof j.enabled==='boolean'){info=j;setActive()}}).catch(()=>{}).finally(()=>{pinging=null});
+  return pinging;
+ }
+ api.configure=c=>{
+  if(!c||typeof c.url!=='string'||typeof c.token!=='string'||!/^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost)[:\/])/.test(c.url))return;
+  const changed=!cfg||cfg.url!==c.url;
+  cfg={url:c.url,token:c.token};
+  if(changed)info=null;
+  setActive();ping(changed);
+ };
+ addEventListener('message',e=>{const d=e.data;if(d&&d.type==='streamlit:render'&&d.args&&d.args.cm_tts)api.configure(d.args.cm_tts)});
+ function trouble(status){
+  if(status===503){if(info)info.enabled=false;pingAt=Date.now()}
+  else if(status===401||status===429)retryAt=Date.now()+600000;
+  else if(++failures>=3){failures=0;retryAt=Date.now()+120000}
+  setActive();
+  if(retryAt>Date.now())setTimeout(setActive,retryAt-Date.now()+50);
+ }
+ async function sha256(text){
+  if(!(window.crypto&&crypto.subtle))return null;
+  const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+  return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+ }
+ async function download(text){
+  try{
+   const hash=await sha256(info.voice+'\n'+text).catch(()=>null);
+   if(hash&&info.base){
+    const r=await fetch(info.base+hash+'.mp3').catch(()=>null);
+    if(r&&r.ok){const b=await r.blob();if(b.size>200){failures=0;return URL.createObjectURL(b)}}
+   }
+   const r=await fetch(cfg.url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,token:cfg.token})});
+   if(!r.ok){trouble(r.status);return null}
+   const b=await r.blob();
+   if(b.size<=200){trouble(0);return null}
+   failures=0;return URL.createObjectURL(b);
+  }catch(e){trouble(0);return null}
+ }
+ function load(raw){
+  const text=clean(raw);
+  if(!api.active||!usable(text))return Promise.resolve(null);
+  let p=clips.get(text);
+  if(p){clips.delete(text);clips.set(text,p);return p}
+  p=download(text).then(url=>{if(!url)clips.delete(text);return url});
+  clips.set(text,p);
+  if(clips.size>80){const [old,op]=clips.entries().next().value;clips.delete(old);op.then(u=>{if(u&&!(current&&current.url===u))URL.revokeObjectURL(u)})}
+  return p;
+ }
+ api.prefetch=list=>{
+  if(!api.active)return;
+  (Array.isArray(list)?list:[list]).slice(0,8).forEach(t=>{load(t)});
+ };
+ function fire(u,type,init){
+  let ev=null;
+  const base={utterance:u,charIndex:0,charLength:0,elapsedTime:0,name:''};
+  try{ev=type==='error'?new SpeechSynthesisErrorEvent('error',{...base,...init}):new SpeechSynthesisEvent(type,{...base,...init})}
+  catch(e){
+   ev=new Event(type);
+   for(const [k,v] of Object.entries({...base,...init}))try{Object.defineProperty(ev,k,{value:v})}catch(x){}
+  }
+  try{u.dispatchEvent(ev)}catch(e){}
+ }
+ function stopAudio(){
+  if(!audio)return;
+  audio.onplaying=audio.onended=audio.onerror=null;
+  try{audio.pause()}catch(e){}
+  audio.removeAttribute('src');
+ }
+ function finish(c){
+  clearInterval(c.timer);
+  if(current===c)current=null;
+  pump();
+ }
+ function useNative(c){
+  if(current!==c)return;
+  c.native=true;
+  let guard=null;
+  const done=()=>{clearTimeout(guard);c.u.removeEventListener('end',done);c.u.removeEventListener('error',done);finish(c)};
+  c.u.addEventListener('end',done);c.u.addEventListener('error',done);
+  guard=setTimeout(done,4000+String(c.u.text||'').length*450);
+  try{native.speak(c.u)}catch(e){done()}
+ }
+ function play(c,url){
+  const u=c.u,text=String(u.text||''),a=audio??=new Audio();
+  stopAudio();
+  c.url=url;
+  const rate=clamp(u.rate,.5,3);
+  a.preload='auto';a.src=url;
+  try{a.preservesPitch=true}catch(e){}
+  a.defaultPlaybackRate=rate;a.playbackRate=rate;
+  try{a.volume=clamp(u.volume,0,1)}catch(e){}
+  let last=-1;
+  a.onplaying=()=>{
+   if(current!==c||c.started)return;
+   c.started=true;c.at=performance.now();
+   a.playbackRate=rate;
+   fire(u,'start');
+   c.timer=setInterval(()=>{
+    if(current!==c||!(a.duration>0)||!Number.isFinite(a.duration))return;
+    const i=Math.min(text.length-1,Math.floor(text.length*a.currentTime/a.duration));
+    if(i>last){last=i;fire(u,'boundary',{charIndex:i,charLength:1,name:'word',elapsedTime:(performance.now()-c.at)/1000})}
+   },90);
+  };
+  a.onended=()=>{
+   if(current!==c)return;
+   stopAudio();
+   fire(u,'end',{charIndex:text.length,elapsedTime:(performance.now()-(c.at||performance.now()))/1000});
+   finish(c);
+  };
+  a.onerror=()=>{
+   if(current!==c)return;
+   stopAudio();
+   if(!c.started){useNative(c);return}
+   fire(u,'error',{error:'synthesis-failed'});finish(c);
+  };
+  try{
+   const p=a.play();
+   if(p&&p.catch)p.catch(()=>{if(current===c&&!c.started){stopAudio();useNative(c)}});
+  }catch(e){stopAudio();useNative(c)}
+ }
+ function pump(){
+  if(current||!queue.length)return;
+  const c=current={u:queue.shift(),id:++serial,started:false,native:false,paused:false,timer:null,url:null};
+  if(!api.active){useNative(c);return}
+  let decided=false;
+  const wait=setTimeout(()=>{if(!decided&&current===c){decided=true;useNative(c)}},api.maxWait);
+  load(c.u.text).then(url=>{
+   if(decided||current!==c)return;
+   decided=true;clearTimeout(wait);
+   if(url)play(c,url);else useNative(c);
+  });
+ }
+ synth.speak=function(u){
+  if(cfg)ping(false);
+  if(!(u instanceof SpeechSynthesisUtterance)||!japanese(u)||(!api.active&&!current&&!queue.length))return native.speak(u);
+  queue.push(u);
+  if(api.active)load(u.text);
+  pump();
+ };
+ synth.cancel=function(){
+  const c=current,waiting=queue;
+  queue=[];current=null;serial++;
+  if(c&&!c.native){
+   clearInterval(c.timer);stopAudio();
+   setTimeout(()=>fire(c.u,'error',{error:c.started?'interrupted':'canceled'}),0);
+  }
+  waiting.forEach(u=>setTimeout(()=>fire(u,'error',{error:'canceled'}),0));
+  return native.cancel();
+ };
+ synth.pause=function(){
+  if(current&&!current.native&&current.started&&audio&&!audio.paused){current.paused=true;try{audio.pause()}catch(e){}}
+  return native.pause();
+ };
+ synth.resume=function(){
+  if(current&&!current.native&&current.paused&&audio){current.paused=false;const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
+  return native.resume();
+ };
+ try{
+  Object.defineProperty(synth,'speaking',{configurable:true,get:()=>!!current||nativeFlag('speaking')});
+  Object.defineProperty(synth,'pending',{configurable:true,get:()=>queue.length>0||nativeFlag('pending')});
+  Object.defineProperty(synth,'paused',{configurable:true,get:()=>!!(current&&current.paused)||nativeFlag('paused')});
+ }catch(e){}
+})();"""
+
+_CM_TTS_FAILED_AT = [0.0]
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cm_tts_shared_secret(url, _key):
+    import json as _json, urllib.request as _request
+    headers = {'apikey': _key, 'Accept': 'application/json'}
+    if _key.startswith('eyJ'):
+        headers['Authorization'] = 'Bearer ' + _key
+    request = _request.Request(url + '/rest/v1/chokomana_tts_config?select=secret&limit=1', headers=headers)
+    with _request.urlopen(request, timeout=6) as response:
+        rows = _json.loads(response.read().decode('utf-8'))
+    return str(rows[0]['secret'])
+
+def cm_tts_config(url, key):
+    import hmac as _hmac, hashlib as _hashlib, time as _time
+    from datetime import datetime as _dt, timezone as _tz
+    url = str(url or '').strip().rstrip('/'); key = str(key or '').strip()
+    if not url or not key or _time.time() - _CM_TTS_FAILED_AT[0] < 300:
+        return None
+    try:
+        shared = _cm_tts_shared_secret(url, key)
+    except Exception:
+        _CM_TTS_FAILED_AT[0] = _time.time()
+        return None
+    day = _dt.now(_tz.utc).strftime('%Y-%m-%d')
+    return {'url': url + '/functions/v1/chokomana-tts',
+            'token': _hmac.new(shared.encode(), ('cm-tts:' + day).encode(), _hashlib.sha256).hexdigest()}
+
+
+def _cm_cloud_tts_frontend(frontend):
+    # 画面のどのプログラムよりも先に読み込む（最初の <script> の前に入れる）。
+    cut = frontend.index('<script>')
+    return frontend[:cut] + '<script>' + CM_CLOUD_TTS_JS + '</script>\n' + frontend[cut:]
+
+
+def _cm_tts_args():
+    try:
+        return cm_tts_config(st.secrets.get('SUPABASE_URL', ''), st.secrets.get('SUPABASE_SERVICE_ROLE_KEY', ''))
+    except Exception:
+        return None
+
+
 def _neba_medal_frontend(frontend):
     """ねばり金（2026-12-23）：まちがえたあと、最後まで3問以上つづけて正解して終えたら、いつものメダルの代わりに出すメダル。
 
@@ -443,6 +678,7 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     frontend = _soroban_priority_frontend(frontend)
     frontend = _stamp_dismiss_frontend(frontend)
     frontend = _neba_medal_frontend(frontend)
+    frontend = _cm_cloud_tts_frontend(frontend)
     digest=hashlib.sha256(('split-v1'+frontend).encode('utf-8')).hexdigest()[:16]
     folder=Path(tempfile.gettempdir())/('soroban_stamp_component_'+digest)
     folder.mkdir(parents=True,exist_ok=True)
@@ -1237,7 +1473,7 @@ if _cm_preview:
     # 確認モード：学習者の確認・履歴・記録を行わず、1問だけ解く。画面からの保存の依頼はすべて受け付けない。
     _question, _mode = cm_preview_question(_cm_preview) if _cm_preview.get('found') else (None, None)
     stamp_component(PACKED_HTML, BGM_JSON, VERSION_JSON, KUKU_GOLD_MEDAL_URI, KUKU_SILVER_MEDAL_URI, KUKU_BRONZE_MEDAL_URI)(
-        hub_speech_speed=None, graduation_result=None, stamp_result=None, stamp_profile_id='',
+        hub_speech_speed=None, graduation_result=None, stamp_result=None, stamp_profile_id='', cm_tts=_cm_tts_args(),
         plan_launch=None, link_status='not_linked', identity_ready=True, bgm_urls={}, startup_timings={},
         preview_question={'id': _cm_preview['id'], 'found': bool(_cm_preview.get('found')), 'question': _question,
                           'mode': _mode, 'label': str(_cm_preview.get('question_label') or '')[:200]},
@@ -1257,7 +1493,7 @@ _startup_timings.update(run_id=str(_startup_time.time_ns()),bgm_status=st.sessio
     component_prepare_ms=round((_startup_time.perf_counter()-_component_started)*1000,2),
     python_to_component_ms=round((_startup_time.perf_counter()-_startup_t0)*1000,2))
 stamp_result=st.session_state.get('soroban_stamp_result')
-event=_component(hub_speech_speed=st.query_params.get('cm_speech_speed'),graduation_result=(st.session_state.get('cm_graduation_result') if (st.session_state.get('cm_graduation_result') or {}).get('profile_id')==stamp_profile_id() else None),stamp_result=stamp_result,stamp_profile_id=stamp_profile_id(),
+event=_component(cm_tts=_cm_tts_args(),hub_speech_speed=st.query_params.get('cm_speech_speed'),graduation_result=(st.session_state.get('cm_graduation_result') if (st.session_state.get('cm_graduation_result') or {}).get('profile_id')==stamp_profile_id() else None),stamp_result=stamp_result,stamp_profile_id=stamp_profile_id(),
     plan_launch=_plan_assignment,
     exam_passed_rank=cm_exam_passed_rank(stamp_profile_id()),
     link_status=st.session_state.get('cm_link_status','not_linked'),
