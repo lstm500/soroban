@@ -1,4 +1,4 @@
-# VERSION: CLEAN-V183-NEBARI-KIN
+# VERSION: CLEAN-V184-NEBARI-KIN-SWAP
 
 CHOKOMANA_SETUP_SQL = "begin;\ncreate or replace function public.chokomana_append_soroban_events_v1(p_device_hash text,p_events jsonb)\nreturns jsonb language plpgsql security invoker set search_path='' as $$\ndeclare v_profile text;v jsonb;r public.chokomana_learning_events;stored jsonb;original jsonb;ids jsonb:='[]';constraint_name text;\nbegin\n if p_device_hash !~ '^[a-f0-9]{64}$' then raise exception 'invalid device proof';end if;\n select profile_id::text into v_profile from public.chokomana_device_links where device_hash=p_device_hash and source_app='soroban';\n if v_profile is null then raise exception 'unverified profile' using errcode='42501';end if;\n if jsonb_typeof(p_events)<>'array' or jsonb_array_length(p_events)>100 or pg_column_size(p_events)>1048576 then raise exception 'invalid_batch';end if;\n for v in select value from jsonb_array_elements(p_events) loop\n  if v->>'profile_id' is distinct from v_profile or v->>'source_app' is distinct from 'soroban' then raise exception 'event owner mismatch' using errcode='42501';end if;\n  if (v->>'schema_version')::int<>1 or coalesce(v->>'event_hash','') !~ '^[a-f0-9]{64}$' then raise exception 'invalid schema or hash';end if;\n  r:=jsonb_populate_record(null::public.chokomana_learning_events,v);r.received_at:=now();\n  original:=to_jsonb(r)-'received_at';\n  select to_jsonb(e)-'received_at' into stored from public.chokomana_learning_events e where e.event_id=r.event_id;\n  if stored is not null then\n   if stored is distinct from original and not coalesce((\n     stored->>'event_type'='record_corrected' and stored->'payload'->>'correction_type'='duplicate_time_interval'\n     and stored->'payload'->'original_event'=original\n   ),false) then raise exception 'event_id_content_conflict' using errcode='23505';end if;\n  else\n   begin\n    insert into public.chokomana_learning_events select r.* on conflict(event_id) do nothing;\n   exception when unique_violation then\n    get stacked diagnostics constraint_name=CONSTRAINT_NAME;\n    if constraint_name<>'cm_event_time_bounds' or r.event_type<>'time_interval_closed' then raise;end if;\n    -- Preserve the entire rejected observation as an append-only correction.\n    -- It is not a second learning interval and must not be added to study time.\n    r.event_type:='record_corrected';\n    r.payload:=jsonb_build_object('correction_type','duplicate_time_interval','reason','duplicate_time_bounds',\n       'original_event',original,'timing_quality','unknown','aggregate_as_time_interval',false);\n    r.event_hash:=encode(sha256(convert_to((to_jsonb(r)-'received_at'-'event_hash')::text,'UTF8')),'hex');\n    insert into public.chokomana_learning_events select r.* on conflict(event_id) do nothing;\n   end;\n   select to_jsonb(e)-'received_at' into stored from public.chokomana_learning_events e where e.event_id=r.event_id;\n   if stored is distinct from to_jsonb(r)-'received_at' then raise exception 'event_id_content_conflict' using errcode='23505';end if;\n  end if;\n  ids:=ids||jsonb_build_array(r.event_id);\n end loop;\n return jsonb_build_object('acked',ids);\nend $$;\nrevoke all on function public.chokomana_append_soroban_events_v1(text,jsonb) from public,anon,authenticated;\ngrant execute on function public.chokomana_append_soroban_events_v1(text,jsonb) to service_role;\ncommit;\n"
 CHOKOMANA_SPEC = 'ちょこまな そろばん ver.167 接続仕様・設定手順\n仕様ID chokomana.learning.v1 / schema_version=1\n対象 GitHub lstm500/soroban の app.py。取得時 HEAD cbad7f0d57db60147a773b9f83638c76c518aa2d、CLEAN-V163-STAMP-RECEIPTS。\n今回の変更: 追記型学習ログ、教材台帳、安全な既存起動チケット方式への識別接続。既存の問題・採点・音声・メダル・履歴の保存先は維持。\n最新の追加仕様に従い、共通時間の単位は整数ミリ秒。以前の依頼の「秒」を共通DBの列として併設しない。\n\n1. 配置と設定の実行順\n(1) このファイルは app.py_ver.167.py。配布物はこの単独Pythonのみ。\n    python app.py_ver.167.py --chokomana-sql > chokomana_learning_v1.sql\n    python app.py_ver.167.py --chokomana-spec > chokomana_spec.txt\n    python app.py_ver.167.py --chokomana-consumer > chokomana_consumer.py\n    python app.py_ver.167.py --chokomana-catalog > chokomana_catalog.json\n    python app.py_ver.167.py --chokomana-sample > chokomana_sample_simulated.json\n    これらのコマンドはStreamlitを起動せず、追加ライブラリを必要としない。\n(2) SQL Editor: プロジェクト kotoba_app / keewulninyoeylgflshb でSQL内容を確認して実行。\n    現在、共通台帳・イベントテーブルは作成済み。この版のSQLは不足していたそろばん専用追記RPCだけを追加する。テーブル・索引・RLS・既存テーブルのGRANTは変更しない。\n    chokomana_stamps、chocomana_state、geometry_attempts_v1、launch_tickets、device_linksは再作成・権限変更しない。\n    既存に同名で異なる構造が生じた場合は適用を止め、共通仕様との互換性を確認すること。\n    166の専用RPCは実DBへ追加済み。未連携端末の拒否を実DBで確認した。実プレイの保存成功はまだ未確認。\n(3) Streamlit Secrets: 既存 SUPABASE_URL、SUPABASE_SERVICE_ROLE_KEY をそのまま使用。\n    SUPABASE_URL は https://keewulninyoeylgflshb.supabase.co。\n    新規 CHOKOMANA_APP_URL="https://<このそろばんアプリのURL>" を設定。メニュー台帳のlaunch_url用。\n    URL未設定時は空文字を返し、直接起動可能とはしない。URLに認証情報・起動チケットを含めない。\n    CHOCOMANA_PROFILE_IDはこの版では使用しない。共有の固定プロフィールへは保存しない。\n(4) GitHubの対象ファイルを app.py にリネームして更新し、従来の方式で起動。リポジトリへのpush・デプロイは未実施。\n(5) 統合アプリから soroban 用 cm_launch チケット付きリンクで開く。普通に直接開くと、未連携でも学習・ローカル記録は続く。\n\n2. 検証済みの既存識別との対応\nDBにはchokomana_launch_tickets(ticket_hash,profile_id UUID,source_app,expires_at,used_at)と\nchokomana_device_links(device_hash,source_app,profile_id UUID)が存在する。いずれもRLS有効、service_roleのみの既存権限。\n参照した chokomana_guest_ver03 の統合アプリは匿名Authの本人IDを検証して一度限りのチケットを発行する。\n子アプリのサーバーがソース=soroban、有効期限内、未使用のチケットを条件付きPATCHで原子的に消費する。\n256bitのランダムな端末用Bearer値を、このアプリのlocalStorageの既存キー chokomana_device_identity_v1_soroban に保持。\nDBにはSHA256(\'soroban:\'+Bearer)だけを保存する。生BearerはURL・学習イベント・操作ログには入れない。\n毎回の保存でサーバーが対応表を確認し、profile_idを照合する。raw profile_idクエリは本人確認に使わない。\n無効・再利用チケットだけで別ブラウザに本人IDを渡さない。サービスキーはPythonサーバーだけで使用。\n別ドメインのlocalStorageは共有しない。共通化は起動チケットによる対応付けで行う。\n共通ID未確定のイベントはprofile_id=null、local_learner_id付きで端末に保持し、共有DBに送らない。\n後から別の子のIDが確定しても、既存の未連携履歴をその子へ自動統合しない。\n同じブラウザの子を切り替える場合、統合側がその子の検証済みIDで新しいチケットを発行する必要がある。\n参照版の統合アプリは匿名利用者をブラウザ単位で復元する方式であり、子ども選択画面を今回追加していない。\n現在の運用で同一端末の複数児を分離する方法は、子ごとに別のブラウザプロフィールを使うこと。\nブラウザ変更・データ削除・別端末では自動復元できない。統合側の元匿名セッションを復元して再起動チケットを発行する対応が必要。\n匿名Authの有効化は統合アプリ側で必要。そろばん側では新しい匿名ユーザーを勝手に作成せず、未連携を表示する。\n\n3. 共通正本と取得方法\n正本テーブル名は全アプリ共通で、今回そろばん専用の詳細履歴テーブルは作らない。\nchokomana_learning_catalog:\n  schema_version integer=1, source_app text, entry_type menu/skill/question,\n  entry_id text, content_version text, payload JSONB, published_at timestamptz(サーバー生成)。\n  PK=(source_app,entry_type,entry_id,content_version)。\n  menu/skillはauthenticatedへSELECT可。正解を含むquestion行は公開SELECT不可。\nchokomana_learning_events:\n  schema_version integer=1,event_id UUID PK,profile_id text,source_app text,\n  app_version text,content_version text,attempt_id UUID,occurrence_id UUID/null,\n  question_id text/null,segment_id UUID,sequence integer>0,occurred_at timestamptz UTC,\n  received_at timestamptz(サーバー生成),event_type text,payload JSONB。\n  UNIQUE(segment_id,sequence)。同じevent_idで異なる内容を再送するとRPCが拒否する。\n  全日時の送信形式はUTC ISO8601 Z付き。全共通時間は整数ms、未取得はnull。\n  authenticatedはprofile_id=auth.uid()::textの行だけSELECT可。anonのSELECT、クライアントの書込は不可。\n  強いサーバー権限で書く前にも端末との検証済み対応を照合する。\n保存経路: 端末の永続outbox → Streamlitコンポーネント → Python検証 → 追記RPC。\n  RPC chokomana_append_soroban_events_v1(p_device_hash text,p_events JSONB) はservice_roleだけ実行可、SECURITY INVOKER。\n統合側は自身の匿名Auth JWTと公開キーで次を取得する。\n  /rest/v1/chokomana_learning_catalog?entry_type=in.(menu,skill)&source_app=eq.soroban\n  /rest/v1/chokomana_learning_events?profile_id=eq.<本人UUID>&source_app=eq.soroban&order=segment_id,sequence\n  /rest/v1/chokomana_stamps?profile_id=eq.<本人UUID>&source_app=eq.soroban\n  大量履歴はevent_idを保ったままページングする。RLSをservice_roleで代用して全件配布しない。\n統合側の現行参照版はスタンプの取得・読み上げまで。台帳・イベントの取得・集計・計画生成は未実装で今回の対象外。\nsource_app=\'soroban\'固定。ファイル名app.pyは識別子ではない。\n\n4. 教材と技能の対応\n教材版 soroban-material-167: 167ではbs2x4の開始数を10〜99へ変更。その他の出題・採点定義は従来どおり。アプリ版は164。\n台帳は既存の計算25、補数6、九九5、暗算3、珠の動きの学習18、段別読み上げ9の合計66メニュー。\n固定教材・技能の詳細な対応は --chokomana-catalog で出力する。\n計算: soroban:calculation:<ba1..ba5x4,bs1..bs5x4,mm1..mm3,md1..md3,a1..a3>\n  技能 soroban:add/sub/mul/div。上級の複合問題は式の演算に対応する複数タグを保持。\n  補習・苦手克服は既存メニューとassignment_contextから mode=drill/review、trigger=remedialで区別。\n補数: soroban:hosu:add|sub:1|2|3。\n  大問の技能はcomplement:add/sub、complement:5/10。substep_idで段階を分離。\n  5/10判断、補数回答、再回答、答えを示した操作案内、任意解説、できたの確認を別イベントにする。\n  できたは申告であり、手元の珠を実測した証拠ではない。\n九九: soroban:kuku:1..5、段別技能 soroban:kuku:1..9 と掛け算タグ。\n暗算: soroban:anzan:1..3、数列・項数・桁数・提示間隔・声入力設定を保持。\n珠の動き: soroban:tutorial:<既存lesson.id>、worked_example後の選択回答として記録。\n読み上げ: soroban:kuku:read:1..9。mode=reading_aloud、回答・正誤なし。スタンプは発行しない。\n技能ラベルやクリック数だけで習得判定をしない。複合問題の誤答原因を個別技能へ断定しない。\n難易度順位はprogression_group_id内のみで比較。対象年齢・未確認の前提技能はnull。\n各メニューの時間はprovisionalで算定式を明記。実測値のように扱わない。\nlaunch_urlからメニューを直接指定する新しい起動方式は追加しない。supports_direct_launch=false、選択手順を返す。\n生成問題は式・数値・演算順を正規化したquestion_id。別数値と同一式の再出題を区別。\n問題の教材スナップショットと正解台帳はサーバー用。固定の全生成問題を事前列挙せず、出題時に台帳へ追記。\n既存の過去履歴200件などは維持し、精密な新ログへ捏造変換しない。\n163版の途中再開データだけは元attempt_idを維持し、legacy_importで旧形式・欠損を明示する。\n完了済み過去履歴や旧未連携スタンプキューを別の子に自動ひも付けしない。既存スタンプを重複発行しない。\n\n5. イベント・時間・同期\n各大問の出題枠はoccurrence_id、補数の段階はsubstep_id、各提出はresponse_id。\n初回のresponse_submittedを後の正解で更新しない。同じ枠の入力し直しは同じoccurrence_id。\n新しいチャレンジのattempt_idは新UUID。再開時は同じID、新segment_id、sequenceはそのsegmentで単調増加。\n回答拒否の空欄はイベント上も誤答にしない。わからない・skipのUIは元アプリにないので追加しない。\n対応するresponse_status列挙値は受理するが、操作されていない事実を捏造しない。\n九九の自動時間切れはtimed_out、明示的移動はabandoned、突然閉じた場合はpauseまでで終了不明。\n最終結果だけで内面の理解・理由・実際の珠操作は判定しない。親の助力は未観測なのでnull。\n時間はperformance.nowで区切り、絶対時刻を区間に併記。入力前の思考、読み上げ、解説も実学習に含む。\n非表示・明示休憩・操作不能な待機は除外。無操作を理由に除外しない。\n非同期のログ送信中もアプリで学習可能なので、その通信をblocking_waitとして除外しない。\n問題提示までの分類できない待機、再読み込みの隙間、時計変更はunknown扱い。実測0と混ぜない。\n5秒ごとの安全な区切り、表示切替、回答、ヒント、非表示、pagehideで端末へ保存。\n他タブが同じ実施を持つ場合は端末leaseで所有者を識別し、非所有者は時間を加算しない。\n他アプリ・他タブも含む計画用時間は、profile_idごとの有効な絶対区間の和集合から算出する。\nattemptの合計や再送数を単純加算しない。日本時間0時で区間を分割する。\nブラウザの強制終了やOS停止で最後のチェックポイント以降を取得できないことがある。欠損を0としない。\n時計ずれの絶対時刻、物理そろばんの操作、画面外の保護者の支援は測定できない。\n送信は最大50イベント・約200KBの小バッチ。30秒の定期送信と区切り時。失敗時は待ち時間を増やし最大5分。\n同じevent_id、attempt_idで再送し、サーバーがACKしたイベントのみoutboxから削除。\nスタンプだけ失敗した場合、ACK済みのイベントを再発行せず、同じattempt_idでスタンプを再送。\noutboxはlocalStorage。未送信件数で切り捨てない。保存容量不足時は設定の接続状態欄に保存できない旨を表示。\nブラウザデータ削除、端末故障、保存拒否時の終了では未送信分を失う可能性がある。\nACK済みの正本はSupabase。端末の出力用キャッシュは最新実施と未送信分、ACKのIDのみ保持し、履歴本体を全件二重保存しない。\n設定不足・通信失敗でも学習を止めない。未連携・未送信を成功と表示しない。\nサービスキー、端末Bearer、認識候補全文、音声、動画、UI速度ログを学習イベントへ混ぜない。\n\n6. 集計定義・実データ出力\n同梱のconsumer参照実装 summarize(events,catalog) は計画や能力評価を行わない。\n初回正答率: 出題枠×小段階の最初のanswered/automatic/is_correct非nullのみ。\n自力初回: 上記から回答前に記録されたhint/解説/答え/見本ありを除外。記録されていない親の助力まで否定しない。\n支援後正解、再回答正解、skip/dont_know/timed_out、除外理由と対象件数を別々に返す。\n共通条件=本人×アプリ×技能×教材版×進級系列×難易度×評価方式×mode×入力・音声等の設定。\n初回正答率と生涯初見は別。生涯履歴が保証されないため生涯初見正答率はnull。\n技能の利用可能分母は台帳available_skill_ids、接触/回答の技能IDを返す。習得とは判定しない。\n後日の同一問題の成績・間隔、異なるquestion_idの成功数・日付・根拠イベントを返し、保持・転用の候補を再計算できる。\nメニュー×難易度×設定別に、有効な完了履歴の直近10件の中央値を計算。3件未満は measured_estimate_ms=null。\n観測中央値と仮設定は分離し、サンプル件数・品質・教材版を保持。再開欠損・時計ずれ・終了不明は目安時間の算定から除外。\n「できた」操作回数を能力点数に換算しない。理解済み・得意・苦手の断定やAI判定を追加しない。\n実データ出力: 学習アプリのiframeの開発者コンソールで window.__chokomanaExportSession() を実行。\n最新の実施1回を共通形式JSONでダウンロードする。引数に保存済みattempt_idも指定可（端末キャッシュ範囲内）。\n設定画面の「学習ログを出力」でも同じJSONを保存できる。既存のUI応答速度ログや動画ログとは別ファイル。\n--chokomana-sample は実際のJS処理を模擬入力で動かした試験例。test_fixture=trueであり、子どもの実履歴ではなく本番へ送信しない。\n\n7. 確認範囲\n模擬: 実際の埋め込みJSで通常25モードの共通開始処理、九九全5レベル、補数、暗算、再開・途中終了、珠の動きと読み上げ。\n  通常計算は代表モードba1で出題・採点・履歴・完了を実行。25モード全問を別々に回帰したという意味ではない。\n  補数の小問・解説、初回誤答→ヒント→再回答、端末保存失敗、未連携・別学習者、pagehide再開を確認。\n  時間試験の期待値: 実学習8000ms、非表示3000ms、明示休憩2000ms。JST跨ぎは前日5000ms・翌日3000ms。\n  イベント重複・逆順、同一ID異内容の拒否、初回成績不変、直近10件・3件未満の中央値、区間和集合を確認。\nローカルPGlite(PostgreSQL互換実行環境): SQL構文、追記RPC、RLS本人/別人、書込権限、正解台帳の非公開を確認。\nSupabase: 現在のテーブル・event_hash列・一意制約・権限を確認。そろばん用RPCを追加し、未検証端末の拒否を実DB確認。実プレイ由来のData API実保存は未確認。\n実ブラウザ/実機のマイク、実音声、実デプロイ環境での処理時間・UI表示は未確認。模擬音声APIによる回帰と区別する。\n他アプリ、統合側の詳細ログ読取・集計UI・今日やるリストは変更していない。\n\n166修正: 通常の次問表示をpage_reload再開として記録していた不具合を修正。segmentが変わった実再開時だけ記録する。catalogは既存INSERT/SELECT権限で動く重複無視とし、サーバーでevent_hash(SHA256)を付加する。\n実確認: app.pyを166へ更新→ちょこまなから起動→設定が接続済みであることを確認→通常チャレンジを1回完了→このチャットへ完了を知らせる。意図的な誤答を子どもの実成績へ混ぜない。\n'
@@ -32,7 +32,7 @@ st.set_page_config(
     layout="wide",
 )
 
-APP_VERSION = 'CLEAN-V183-NEBARI-KIN'
+APP_VERSION = 'CLEAN-V184-NEBARI-KIN-SWAP'
 BUCKET_NAME = "music"
 SIGNED_URL_EXPIRES_IN = 3600
 
@@ -336,11 +336,11 @@ def _stamp_dismiss_frontend(frontend):
 
 
 def _neba_medal_frontend(frontend):
-    """ねばり金（2026-12-23）：まちがえたあと、最後まで3問以上つづけて正解して終えたら、いつものメダルとは別にもらえる印。
+    """ねばり金（2026-12-23）：まちがえたあと、最後まで3問以上つづけて正解して終えたら、いつものメダルの代わりに出すメダル。
 
-    ・金・銀・銅・白のメダルとルーレットの回数・確率は変えない。検定（最後にまとめて採点）と「学ぶ」は対象外。
+    ・保存する正解数・金銀銅白の判定と、ルーレットの回数・確率は変えない（差し替えるのは子どもに見せるメダル）。検定（最後にまとめて採点）と「学ぶ」は対象外。
     ・ヒントを使った問題は「つづけて正解」に数えない。まちがいにも数えない。
-    ・まちがえた直後から、あと何問でねばり金かを画面に出す。取れたら結果画面と音声でほめる。
+    ・もらえる条件は画面に出さない（2026-12-24）。取れたときだけ、結果画面のメダルを差し替えて音声でほめる。
     """
     script = r"""
   const NEBA_MIN=3,NEBA_LINE='間違えたあとによく踏ん張りました！';
@@ -351,16 +351,6 @@ def _neba_medal_frontend(frontend):
     let tail=0;for(let n=keys.length-1;n>=0&&a.answers[keys[n]]===true;n--)tail++;
     const left=a.total_count-keys.length;
     return tail+left>=NEBA_MIN?{left,earned:left===0}:null;
-  }
-  function cmNebaChip(a){
-    root.querySelectorAll('.neba-chip').forEach(el=>el.remove());
-    const state=a?.status==='active'?cmNebaState(a):null;if(!state)return;
-    const anchor=a.menu_id?.startsWith('soroban:estimate:')?$('#roughTime')?.closest('p')
-      :({calculation:$('#questionCard .qtop'),hosu:$('#hosuProgress'),kuku:$('#kukuCorrectCount')?.parentElement,anzan:$('#anzanCorrectCount')?.parentElement})[a.category_key];
-    if(!anchor)return;
-    const chip=document.createElement('div');chip.className='neba-chip';chip.setAttribute('role','status');
-    chip.innerHTML=state.earned?'🏅 ねばり<ruby>金<rt>きん</rt></ruby> たっせい！':'🏅 あと <strong>'+state.left+'</strong><ruby>問<rt>もん</rt></ruby> つづけて <ruby>正解<rt>せいかい</rt></ruby>で「ねばり<ruby>金<rt>きん</rt></ruby>」！';
-    anchor.after(chip);
   }
   function cmNebaLine(a){return a?.neba===true?NEBA_LINE:''}
   function cmNebaSpeak(a){
@@ -376,41 +366,37 @@ def _neba_medal_frontend(frontend):
     const n=Object.values(learningState.attempts).filter(a=>a.neba===true&&a.status==='completed'&&a.profile_id===(stampProfile||null)).length;
     el.hidden=!n;el.querySelector('strong').textContent=n;
   }
-  function cmNebaPopup(a){
-    $('#dailyMedalNeba').hidden=a.neba!==true;
+  function cmNebaPopup(a,saved){
+    if(a.neba!==true)return;
+    const icon=$('#dailyMedalIcon');icon.className='cm-stamp neba';icon.setAttribute('aria-label','ねばり金メダル');
+    $('#dailyMedalGrade').textContent='金';$('#dailyMedalChar').textContent='粘';$('#dailyMedalReading').textContent='ねばり';
+    if(saved)$('#dailyMedalTitle').textContent='ねばり金メダルを獲得しました';
   }
 """
     style = """<style>
-.neba-chip{margin:6px 0;padding:6px 10px;border:2px solid #e08a2c;border-radius:12px;background:#fff4dd;color:#7a3f00;font-size:15px;font-weight:800;line-height:1.7;text-align:center}
-.neba-chip strong{font-size:20px}
-.neba-chip rt,#dailyMedalNeba rt,#homeNeba rt{font-size:.55em}
-#dailyMedalNeba{margin:12px 0;padding:12px 10px;border:2px solid #e08a2c;border-radius:16px;background:#fff4dd;color:#7a3f00;font-weight:850;line-height:1.9}
-#dailyMedalNeba[hidden],#homeNeba[hidden]{display:none}
-#dailyMedalNeba .neba-coin{width:84px;height:84px;margin:0 auto 6px;border-radius:50%;border:5px double #d2691e;background:radial-gradient(circle at 28% 18%,#fff9cf,#ffc94d 49%,#e8862b);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#6b2f00;line-height:1.15}
-#dailyMedalNeba .neba-coin b{font-size:32px}#dailyMedalNeba .neba-coin span{font-size:11px}
+#dailyMedalPopup .cm-stamp.neba{background:radial-gradient(circle at 28% 18%,#fff9cf,#ffc94d 49%,#e8862b);border-color:#d2691e;color:#6b2f00}
+#homeNeba rt{font-size:.55em}
+#homeNeba[hidden]{display:none}
 #homeNeba{margin:8px auto;padding:6px 14px;width:fit-content;border:2px solid #e08a2c;border-radius:999px;background:#fff4dd;color:#7a3f00;font-weight:800;line-height:1.8}
 </style>"""
     patches = [
         ('<div id="dailyMedalPopup" class="hidden"', style + '<div id="dailyMedalPopup" class="hidden"'),
-        ('    <p id="dailyMedalCategory"></p>',
-         '    <div id="dailyMedalNeba" hidden><div class="neba-coin" role="img" aria-label="ねばり金"><b>粘</b><span>ねばり</span></div><div>ねばり<ruby>金<rt>きん</rt></ruby>を<ruby>獲得<rt>かくとく</rt></ruby>！</div><div><ruby>間違<rt>まちが</rt></ruby>えたあとによく<ruby>踏<rt>ふ</rt></ruby>ん<ruby>張<rt>ば</rt></ruby>りました！</div></div>\n    <p id="dailyMedalCategory"></p>'),
         ('  <div class="home-rank-track-grid">',
          '  <p id="homeNeba" hidden>🏅 ねばり<ruby>金<rt>きん</rt></ruby> <strong>0</strong><ruby>個<rt>こ</rt></ruby></p>\n  <div class="home-rank-track-grid">'),
         ('  let dailyMedalAttempt = null;', script + '  let dailyMedalAttempt = null;'),
-        # 表示：新しい回を始めたら消し、問題が出るたび・答えるたびに作り直す。
-        ('  function beginSharedStamp(kind,difficulty,total,resume=null){\n', '  function beginSharedStamp(kind,difficulty,total,resume=null){\n    cmNebaChip(null);\n'),
-        ("learningClock.index=index;learningClock.phase='answer';learningClock.perf=performance.now();learningSave();",
-         "learningClock.index=index;learningClock.phase='answer';learningClock.perf=performance.now();learningSave();cmNebaChip(a);"),
-        ("q.completed=true;q.answered_at=new Date().toISOString();}learningPhase('review');learningSave()}",
-         "q.completed=true;q.answered_at=new Date().toISOString();}learningPhase('review');learningSave();cmNebaChip(a)}"),
-        ("roughHost.querySelector('#roughBack').onclick=roughMenu;", "roughHost.querySelector('#roughBack').onclick=roughMenu;cmNebaChip(attempt);"),
         # 判定：最後まで終えたときだけ。学習記録にも残す（みまもり等であとから数えられるように）。
         ("    learningSnapshot(a,'completed');learningActive=null;",
          "    a.neba=cmNebaState(a)?.earned===true;\n"
          "    if(a.neba)cmEmit(a,'learning_activity',{activity_type:'neba_medal_earned',substep_id:null,result:'earned',observation_basis:'three_or_more_correct_to_the_end_after_a_mistake'});\n"
          "    learningSnapshot(a,'completed');cmNebaHome();learningActive=null;"),
-        ("    dailyMedalAttempt = a.attempt_id;\n    if (opening)", "    cmNebaPopup(a);\n    dailyMedalAttempt = a.attempt_id;\n    if (opening)"),
+        ("    dailyMedalAttempt = a.attempt_id;\n    if (opening)", "    cmNebaPopup(a,status==='saved');\n    dailyMedalAttempt = a.attempt_id;\n    if (opening)"),
         ("  function refreshGraduationUi(){\n", "  function refreshGraduationUi(){\n    cmNebaHome();\n"),
+        # 結果画面の文とアプリ内のメダル数も、いつものメダルの代わりにねばり金にする。
+        ("    entry[tier] = getKukuMedalCount(level, tier) + 1;\n", "    if (cmNebaState(kukuStampAttempt)?.earned) return tier;\n    entry[tier] = getKukuMedalCount(level, tier) + 1;\n"),
+        ("    challengeMedalStats.modes[currentMode][tier.key] += 1;\n", "    if (cmNebaState(mainStampAttempt)?.earned) return tier.key;\n    challengeMedalStats.modes[currentMode][tier.key] += 1;\n"),
+        ("    const medalText = earnedMedal\n", "    const medalText = kukuStampAttempt?.neba === true ? 'ねばり金メダルを1枚獲得しました。' : earnedMedal\n"),
+        ("    if (earnedChallengeMedal) {\n      const label", "    if (cmNebaState(mainStampAttempt)?.earned) resultMessage += ' ねばり金メダルを1枚獲得しました。';\n    else if (earnedChallengeMedal) {\n      const label"),
+        ("'問 せいかい！　'+({gold:'金',silver:'銀',bronze:'銅',white:'白'})[grade]+'メダル';", "'問 せいかい！　'+(attempt.neba===true?'ねばり金':({gold:'金',silver:'銀',bronze:'銅',white:'白'})[grade])+'メダル';"),
         # 音声：終わりの読み上げがある画面では、その中に入れる（別に読むと互いに打ち消すため）。
         ("    const makeUtterance = (\n", "    openingMessage = [openingMessage, cmNebaLine(mainStampAttempt)].filter(Boolean).join('') || null;\n\n    const makeUtterance = (\n"),
         ("    if (\n      scoreInfo.challengeCount > 0 &&\n      scoreInfo.challengeCount % 5 === 0\n    ) {\n      messages.push(",
