@@ -923,6 +923,100 @@ def _neba_medal_frontend(frontend):
     return frontend
 
 
+CM_PARENT_REVIEW_MENU_ID = 'soroban:parent_review:mixed'
+# 教材台帳（DB）には is_active=false で登録済み。ふだんの単元の一覧（CHOKOMANA_MENUS）には入れない。
+CM_PARENT_REVIEW_MENU = {'source_app': 'soroban', 'menu_id': CM_PARENT_REVIEW_MENU_ID, 'name': '復習', 'category_key': 'parent_review',
+                         'skill_id': 'soroban:parent_review', 'difficulty': 'mixed', 'difficulty_order': 99, 'question_count': 6,
+                         'mode_kind': 'challenge', 'progression_group_id': 'soroban:parent_review'}
+
+
+def _soroban_parent_review_frontend(frontend):
+    """親と学習の復習（2026-12-25）。「きょう やること」の「復習-そろばん」から開いたとき、
+    単元をまたいで復習の問題だけ（1〜6問）を続けて出す。
+
+    ・出す問題は、保護者が「一緒にやった」を押した問題と同じ単元（同じ形）の、数を変えた問題（単元ごとに1問）。
+      その日の一覧は集約アプリが決めて public.cm_parent_reviews に残す。
+    ・回は「復習」（soroban:parent_review:mixed）として記録し、メダル・達成はチャレンジモードと同じ流れに乗せる。
+    ・1問ごとの記録には復習の印（parent_review）と元の単元を付ける（正答率は元の単元で数える）。
+    ・修了した単元の問題が入っていても、復習の回は止めない。
+    """
+    def swap(old, new):
+        nonlocal frontend
+        assert frontend.count(old) == 1, old[:50]
+        frontend = frontend.replace(old, new, 1)
+
+    swap("function cmApplyPlan(a){", r"""const CM_PARENT_REVIEW_MENU='soroban:parent_review:mixed';
+  let cmParentReviewSession=false;
+  function cmStartParentReview(a){
+    const qs=[];
+    for(const t of a.review_targets){
+      const mode=String(t.mode||'');
+      if(!modeInfo[mode]||qs.length>=6)continue;
+      const q=makeOneQuestion(mode);
+      q.isWeakness=false;q.cmUnitMenu='soroban:calculation:'+mode;q.cmUnitMode=mode;
+      qs.push(q);
+    }
+    if(!qs.length)return false;
+    showChallengeMenu();cmPlanAssignment=a;
+    return startMode(qs[0].cmUnitMode,{presetQuestions:qs,totalQuestions:qs.length,parentReview:true})!==false;
+  }
+  function cmApplyPlan(a){""")
+    swap("const menu=CM_MENU_CATALOG.find(m=>m.menu_id===a.menu_id);if(!menu)return;\n    const parts=a.menu_id.split(':');",
+         r"""if(a.menu_id===CM_PARENT_REVIEW_MENU){
+      // 復習の一覧がまだ届いていないときは、届いてから始める。
+      if(!Array.isArray(a.review_targets))return;
+      cmPlanAppliedNonce=a.nonce;
+      try{if(!cmStartParentReview(a))throw new Error('no review question')}
+      catch(e){const el=$('#chokomanaLinkStatus');if(el)el.hidden=false;if(el)el.textContent='復習を開けませんでした。メニューから選んでください。';}
+      return;
+    }
+    const menu=CM_MENU_CATALOG.find(m=>m.menu_id===a.menu_id);if(!menu)return;
+    const parts=a.menu_id.split(':');""")
+    swap("if(!graduationCanStart('soroban:calculation:'+mode))return false;",
+         "if(!options.parentReview&&!graduationCanStart('soroban:calculation:'+mode))return false;")
+    # 回の単元を「復習」にする（読み直して続きから始めたときも「復習」のままにする）。
+    swap('learningMenu(mainStampAttempt,`soroban:calculation:${mode}`,"soroban:"+(MODE_GROUPS.find(g=>g.modes.includes(mode))?.key||"advanced"),1);',
+         'cmParentReviewSession=!!(mainStampAttempt&&(options.parentReview||mainStampAttempt.menu_id===CM_PARENT_REVIEW_MENU));'
+         'if(cmParentReviewSession){mainStampAttempt.category_key="parent_review";mainStampAttempt.difficulty="mixed";learningMenu(mainStampAttempt,CM_PARENT_REVIEW_MENU,"soroban:parent_review",99);}'
+         'else learningMenu(mainStampAttempt,`soroban:calculation:${mode}`,"soroban:"+(MODE_GROUPS.find(g=>g.modes.includes(mode))?.key||"advanced"),1);')
+    # 1問ごとの記録：問題の種類は元の単元、復習の印を付ける。
+    swap("variant_group:a.menu_id,skill_ids:learningSkills(a,q),difficulty:a.difficulty,format,",
+         "variant_group:q.cmUnitMenu||a.menu_id,skill_ids:learningSkills(a,q),difficulty:a.difficulty,format,")
+    swap("cmEmit(a,'item_presented',{question_family_id:q.variant_group,",
+         "cmEmit(a,'item_presented',{...(a.menu_id===CM_PARENT_REVIEW_MENU?{parent_review:true}:{}),question_family_id:q.variant_group,")
+
+    # ここから下は、復習の回を「その単元のチャレンジ1回」として数えないための切り分け。
+    # （得点ランキング・チャレンジ回数・級の認定・レベルアップ・苦手の記録が、ふだんの単元と混ざらないようにする）
+    import re
+
+    def resub(pattern, repl, count=1):
+        nonlocal frontend
+        frontend, n = re.subn(pattern, repl, frontend)
+        assert n == count, pattern[:50]
+
+    # 問題ごとに、その問題の単元として扱う（苦手の記録などが元の単元に付く）。
+    resub(r"(const q =\s*questions\[index\];)(\s*if \(!isValidQuestion\(q\)\) \{)",
+          r"\1 if(cmParentReviewSession&&q&&q.cmUnitMode&&modeInfo[q.cmUnitMode])currentMode=q.cmUnitMode;\2")
+    # 見出しは「復習」。
+    resub(r"(苦手克服｜\$\{shortModeName\(mode\)\}`\s*:\s*)modeInfo\[mode\]\.title;", r"\1(cmParentReviewSession?'復習':modeInfo[mode].title);")
+    # 結果：得点・ランキング・チャレンジ回数・レベルアップは出さない。「もう一回チャレンジ」も出さない（同じ日の復習は1回）。
+    resub(r"if\s*\(\s*activeRemedialSkillId\s*\|\|\s*activeWeaknessChallengeMode\s*\)\s*\{(\s*challengeScore\.challengeCount\s*=\s*getChallengeCount\()",
+          r"if (activeRemedialSkillId || activeWeaknessChallengeMode || cmParentReviewSession) {\1")
+    resub(r"const timedResult\s*=\s*!activeRemedialSkillId\s*&&\s*!activeWeaknessChallengeMode;",
+          "const timedResult = !activeRemedialSkillId && !activeWeaknessChallengeMode && !cmParentReviewSession;")
+    resub(r"const canPromote\s*=\s*!activeRemedialSkillId\s*&&", "const canPromote = !cmParentReviewSession && !activeRemedialSkillId &&")
+    resub(r"let resultMessage;\s*if \(activeRemedialSkillId\) \{",
+          "let resultMessage; if (cmParentReviewSession) { resultMessage = `復習${sessionTotalQuestions}問終了。${outcomeSummary}です。`; } else if (activeRemedialSkillId) {")
+    resub(r"if\s*\(\s*!activeRemedialSkillId\s*&&\s*!activeWeaknessChallengeMode\s*\)\s*\{(\s*resultMessage \+=)",
+          r"if (!activeRemedialSkillId && !activeWeaknessChallengeMode && !cmParentReviewSession) {\1")
+    # 見出しの下の説明（ふだんは「12問・金メダル基準5分」）は、復習の問題数にする。
+    resub(r"(\}, 1000\);\s*)if \(activeRemedialSkillId\) \{(\s*statusSub\.textContent =)",
+          r"\1if (cmParentReviewSession) { statusSub.textContent = `復習${sessionTotalQuestions}問`; } else if (activeRemedialSkillId) {\2")
+    resub(r'(\$\("#retryBtn"\)\.textContent\s*=\s*"もう一回チャレンジ";)', r'\1 $("#retryBtn").hidden = cmParentReviewSession;', 2)
+    resub(r"(function saveCompletedSession\(\s*record\s*\) \{\s*if \(\s*sessionHistorySaved \|\|)", r"\1 cmParentReviewSession ||")
+    return frontend
+
+
 @st.cache_resource(max_entries=2)
 def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, kuku_silver_medal_uri, kuku_bronze_medal_uri):
     frontend = __import__('zlib').decompress(__import__('base64').b64decode(packed_html)).decode('utf-8')
@@ -952,6 +1046,7 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     frontend = _stamp_dismiss_frontend(frontend)
     frontend = _neba_medal_frontend(frontend)
     frontend = _graduation_storage_frontend(frontend)
+    frontend = _soroban_parent_review_frontend(frontend)
     frontend = _cm_text_frontend(frontend)
     frontend = _cm_cloud_tts_frontend(frontend)
     digest=hashlib.sha256(('split-v1'+frontend).encode('utf-8')).hexdigest()[:16]
@@ -1152,7 +1247,7 @@ def cm_validate_record(record,profile):
         raise StampSaveError('profile_mismatch')
     if not profile:raise StampSaveError('missing_profile')
     category=record.get('category_key')
-    if category not in ('calculation','hosu','kuku','anzan','exam'):raise StampSaveError('invalid_record')
+    if category not in ('calculation','hosu','kuku','anzan','exam','parent_review'):raise StampSaveError('invalid_record')
     def date(value):
         d=datetime.fromisoformat(str(value).replace('Z','+00:00'))
         if d.tzinfo is None:raise ValueError()
@@ -1166,7 +1261,7 @@ def cm_validate_record(record,profile):
     if status not in ('completed','interrupted'):raise StampSaveError('invalid_status')
     answers=record.get('answers',{})
     if not isinstance(answers,dict) or len(answers)>total or any(type(v)!=bool for v in answers.values()) or sum(answers.values())!=correct:raise StampSaveError('invalid_score')
-    menu=next((m for m in CHOKOMANA_MENUS if m['menu_id']==record.get('menu_id')),None)
+    menu=CM_PARENT_REVIEW_MENU if record.get('menu_id')==CM_PARENT_REVIEW_MENU_ID else next((m for m in CHOKOMANA_MENUS if m['menu_id']==record.get('menu_id')),None)
     if not menu or menu['category_key']!=category:raise StampSaveError('invalid_menu')
     if status=='completed' and len(answers)!=total and menu['mode_kind']!='reading':raise StampSaveError('incomplete_attempt')
     if status=='completed' and menu['mode_kind']=='challenge' and record.get('grade') not in ('gold','silver','bronze','white'):raise StampSaveError('invalid_grade')
@@ -1215,8 +1310,12 @@ def cm_validate_record(record,profile):
 
 def cm_stamp_row(record,grade):
     labels={'calculation':('そろばん・計算','算','さん'),'hosu':('補数名人','補','ほ'),
-        'kuku':('九九名人','九','きゅう'),'anzan':('暗算名人','暗','あん'),'exam':('そろばん検定','検','けん')}
+        'kuku':('九九名人','九','きゅう'),'anzan':('暗算名人','暗','あん'),'exam':('そろばん検定','検','けん'),
+        'parent_review':('復習','復','ふく')}
     label,char,reading=labels[record['category_key']]
+    if record['category_key']=='parent_review':
+        # 親と学習の復習：ほかの回と同じ決まり。1問も正解していない回は白（DBの決まりと同じ）。
+        grade='white' if record['correct_count']<=0 else cm_grade(record['correct_count'],record['total_count'])
     if record['menu_id'].startswith('soroban:estimate:'):
         label=next(m['name'] for m in CHOKOMANA_MENUS if m['menu_id']==record['menu_id'])
         char,reading='概','がい'
@@ -1286,7 +1385,12 @@ def cm_validate_events(events,profile):
         if e['event_type']=='support_used' and p.get('support_type') not in ('hint','explanation','answer','worked_example','parent','replay'):raise StampSaveError('invalid_support')
         if e['event_type']=='time_interval_closed' and p.get('timing_quality') not in ('complete','partial','estimated','unknown'):raise StampSaveError('invalid_quality')
         if e['event_type']=='item_presented' and p.get('presentation_kind') not in ('new','scheduled_repeat','retry'):raise StampSaveError('invalid_presentation')
-        if e['event_type']=='session_started' and not any(m['menu_id']==p.get('menu_id') for m in CHOKOMANA_MENUS):raise StampSaveError('invalid_menu')
+        if e['event_type']=='session_started' and p.get('menu_id')!=CM_PARENT_REVIEW_MENU_ID and not any(m['menu_id']==p.get('menu_id') for m in CHOKOMANA_MENUS):raise StampSaveError('invalid_menu')
+        if e['event_type']=='item_presented' and p.get('parent_review') is True:
+            # 復習の回の1問に、元の単元を付ける（正答率を元の単元で数えるため）。
+            unit=next((m for m in CHOKOMANA_MENUS if m['menu_id']==p.get('question_family_id')),None)
+            if not unit:raise StampSaveError('invalid_menu')
+            p=e['payload']={**p,'unit_menu_id':unit['menu_id'],'unit_category_id':unit['category_key'],'unit_difficulty_id':unit['difficulty'],'unit_progression_group_id':unit['progression_group_id']}
         if e['event_type']=='session_ended' and p.get('status') not in ('completed','abandoned','interrupted','timed_out'):raise StampSaveError('invalid_status')
         clean.append({k:e.get(k) for k in ('schema_version','event_id','profile_id','source_app','app_version','content_version','attempt_id','occurrence_id','question_id','segment_id','sequence','occurred_at','event_type','payload')})
     return clean
@@ -1474,7 +1578,7 @@ def process_soroban_stamp_event(event):
         raw=event.get('learning')
         if raw:
             if raw.get('profile_id')!=profile:raise StampSaveError('profile_mismatch')
-            menu=next((m for m in CHOKOMANA_MENUS if m['menu_id']==raw.get('menu_id')),None)
+            menu=CM_PARENT_REVIEW_MENU if raw.get('menu_id')==CM_PARENT_REVIEW_MENU_ID else next((m for m in CHOKOMANA_MENUS if m['menu_id']==raw.get('menu_id')),None)
             if raw.get('status')=='completed' and menu and menu['mode_kind']=='challenge':
                 record=cm_validate_record(raw,profile)
                 if record['category_key']=='exam':st.session_state.pop('cm_exam_passed_rank',None)
@@ -1494,6 +1598,24 @@ def process_soroban_stamp_event(event):
             result['code']='event_conflict' if e.code==409 else 'save_permission_denied' if e.code in (401,403) else 'request_rejected' if e.code==400 else 'save_failed'
         else:result['code']='save_failed'
     st.session_state['soroban_stamp_last_delivery']=delivery;st.session_state['soroban_stamp_result']=result;return True
+
+
+def cm_parent_review_targets(profile, plan_item_id):
+    """「復習-そろばん」で出す単元（その日の復習の一覧）。読めなかったときは None（画面は届くまで待つ）。"""
+    from uuid import UUID
+    cached = st.session_state.get('cm_parent_review_targets')
+    if isinstance(cached, dict) and cached.get('id') == plan_item_id:
+        return cached['targets']
+    try:
+        rows = cm_request('GET', '/rest/v1/cm_parent_reviews', params={
+            'id': 'eq.' + str(UUID(plan_item_id)), 'profile_id': 'eq.' + str(profile), 'source_app': 'eq.soroban',
+            'select': 'items', 'limit': '1'})
+    except Exception:
+        return None
+    items = rows[0].get('items') if rows else []
+    targets = [{'mode': str(i.get('mode') or '')[:40]} for i in (items if isinstance(items, list) else []) if isinstance(i, dict)][:6]
+    st.session_state['cm_parent_review_targets'] = {'id': plan_item_id, 'targets': targets}
+    return targets
 
 
 def cm_review_value(terms, op):
@@ -1758,7 +1880,10 @@ if _cm_preview:
 cm_capture_plan_ticket(st.session_state)
 _plan_assignment=cm_verified_plan_assignment(st.session_state,stamp_profile_id(),'soroban',
     lambda p:cm_request('GET','/rest/v1/chokomana_launch_tickets',params=p))
-if _plan_assignment and _plan_assignment['mode']=='review':
+if _plan_assignment and _plan_assignment['menu_id']==CM_PARENT_REVIEW_MENU_ID:
+    # 親と学習の復習（復習-そろばん）：チャレンジモードの画面で、復習の問題だけを出す。
+    _plan_assignment=dict(_plan_assignment,review_targets=cm_parent_review_targets(stamp_profile_id(),_plan_assignment['plan_item_id']))
+elif _plan_assignment and _plan_assignment['mode']=='review':
     cm_render_review(_plan_assignment,stamp_profile_id())
     st.stop()
 _component_started=_startup_time.perf_counter()
