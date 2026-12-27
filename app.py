@@ -452,6 +452,68 @@ def _soroban_priority_frontend(frontend):
     assert frontend.count(quiz) == 1
     return frontend.replace(quiz, '(function(a){a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a})(lesson.quiz.options).forEach(', 1)
 
+# 入れ直し（2026-12-27）：計算のチャレンジでまちがえたら、答えは出さずに、同じ問題をもう一度そろばんに入れ直して答える。
+# ・成績（正解数・メダル・連続正解・苦手の記録）は、これまでどおり最初の答えで決まる。入れ直しの答えでは変わらない。
+# ・入れ直しの答えは、同じ問題の2回目以降の回答（response_index 2〜）として学習記録に残す（レポートは1回目だけを数える）。
+# ・入れ直しで正解したら次の問題へ。3回入れ直してもちがうときは、答えを出さないまま次へ進む（先に進めなくならないように）。
+# ・珠ヒントを使った問題は、これまでどおり（ヒントで珠の動きを見ているので、答えを出して次へ進む）。
+SOROBAN_REDO_LIMIT = 3
+SOROBAN_REDO_TEXT = {
+    'そろばんに入れ直そう': 'そろばんに{入|い}れ{直|なお}そう',
+    '入れ直して正解！': '{入|い}れ{直|なお}して{正解|せいかい}！',
+    'まだ違うよ': 'まだ{違|ちが}うよ',
+    '次の問題に進むよ': '{次|つぎ}の{問題|もんだい}に{進|すす}むよ',
+}
+SOROBAN_REDO_PATCHES = [
+    ("const ok = user === q.answer;",
+     """const ok = user === q.answer;
+    const cmRedoNext = () => setTimeout(() => { index += 1; if (index >= sessionTotalQuestions) finish(false); else renderQuestion(); }, 140);
+    const cmRedoOpen = () => { if (questions[index] !== q) return; answerInput.value = ""; locked = false; learningPhase("answer"); scheduleVoiceRestart(350); };
+    if (window.cmSorobanRedo && cmSorobanRedo.q === q && cmSorobanRedo.index === index) {
+      const redo = cmSorobanRedo; redo.tries += 1;
+      learningResponse(mainStampAttempt,index,ok,"answer",user);
+      learningPhase("review");
+      if (ok || redo.tries >= __REDO_LIMIT__) {
+        window.cmSorobanRedo = null;
+        const done = ok ? "入れ直して正解！" : "次の問題に進むよ";
+        feedback.textContent = done; feedback.className = `feedback ${ok ? "good" : "bad"}`;
+        speakAnswerFeedback(ok, 0, cmRedoNext, done);
+      } else {
+        feedback.textContent = "まだ違うよ。もう一度、そろばんに入れ直そう"; feedback.className = "feedback bad";
+        speakAnswerFeedback(false, 0, cmRedoOpen, "まだ違うよ。もう一度、入れ直そう");
+      }
+      return;
+    }
+    const cmRedoStart = !ok && !((Number(ensureQuestionTiming(index).hintCount) || 0) > 0);"""),
+    ("        : `残念！ 答えは ${q.answer}`;",
+     '        : "残念！ もう一度、そろばんに入れ直そう";'),
+    ('    if(!ok)cmSupport(mainStampAttempt,mainStampAttempt?.questions[String(index)],"answer",null,null,true);',
+     '    if(!ok&&!cmRedoStart)cmSupport(mainStampAttempt,mainStampAttempt?.questions[String(index)],"answer",null,null,true);\n'
+     '    if(cmRedoStart)window.cmSorobanRedo={q,index,tries:0};'),
+    ("""    speakAnswerFeedback(
+      ok,
+      correctStreak,
+      advanceAfterFeedback,
+      hintUsed
+        ? "珠ヒントとして記録しました。"
+        : null
+    );""",
+     """    speakAnswerFeedback(
+      ok,
+      correctStreak,
+      cmRedoStart ? cmRedoOpen : advanceAfterFeedback,
+      hintUsed
+        ? "珠ヒントとして記録しました。"
+        : cmRedoStart ? "残念！もう一度、入れ直そう" : null
+    );"""),
+]
+
+def _soroban_redo_frontend(frontend):
+    for before, after in SOROBAN_REDO_PATCHES:
+        assert frontend.count(before) == 1, 'soroban redo: ' + before[:40]
+        frontend = frontend.replace(before, after.replace('__REDO_LIMIT__', str(SOROBAN_REDO_LIMIT)), 1)
+    return frontend
+
 def _cm_publish_page(frontend, folder, static_args=None):
     """画面を folder に書き出す。変わらない大きな部分は別ファイルにして、ブラウザに覚えさせる（2026-12-22）。
 
@@ -1018,7 +1080,7 @@ def _cm_text_frontend(frontend):
     assert frontend.count(anchor) == 1, 'cm text speech anchor'
     frontend = frontend.replace(anchor, anchor + "\n    if (window.cmText && message) message = cmText.speech(String(message));", 1)
     cut = frontend.index('<script>')
-    return (frontend[:cut] + '<script>(d=>{window.CM_TEXT_TABLE=d.t;window.CM_TEXT_WORDS=d.w})(' + table + ');</script>\n<script>' + CM_TEXT_JS + '</script>\n' + frontend[cut:])
+    return (frontend[:cut] + '<script>(d=>{window.CM_TEXT_TABLE=d.t;window.CM_TEXT_WORDS=d.w;Object.assign(d.t,' + json.dumps(SOROBAN_REDO_TEXT, ensure_ascii=False) + ')})(' + table + ');</script>\n<script>' + CM_TEXT_JS + '</script>\n' + frontend[cut:])
 
 
 def _cm_cloud_tts_frontend(frontend):
@@ -1235,6 +1297,7 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     frontend = _soroban_exam_lock_frontend(frontend)
     frontend = _soroban_preview_frontend(frontend)
     frontend = _soroban_priority_frontend(frontend)
+    frontend = _soroban_redo_frontend(frontend)
     frontend = _stamp_dismiss_frontend(frontend)
     frontend = _neba_medal_frontend(frontend)
     frontend = _graduation_storage_frontend(frontend)
