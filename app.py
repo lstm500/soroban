@@ -402,6 +402,109 @@ def _soroban_exam_lock_frontend(frontend):
     return frontend
 
 
+# 鍵のPIN解除（2026-12-28）：みまもりの管理用PIN（数字6桁）を入れると、10分間だけ鍵のかかった項目を選べる。
+# ・対象は、学習モードのSTEP・ざっくり名人・そろばん検定チャレンジ。修了（桜マーク）の項目は鍵ではないので開かない。
+# ・PINの照合はサーバー側だけで行う（画面にもコードにもPINは持たない）。解除は記録に残さず、画面を開き直すと鍵に戻る。
+SOROBAN_LOCK_PIN_JS = r"""const cmLockPin=(()=>{
+    let until=0,owner='',flight=null,failTimer=null,endTimer=null,shown=false,message='';
+    const isOpen=()=>until>Date.now()&&owner===stampProfile;
+    const say=text=>{message=text;root.querySelectorAll('.cm-lock-pin-message').forEach(el=>{el.textContent=text})};
+    const busy=on=>root.querySelectorAll('.cm-lock-pin form button').forEach(b=>{b.disabled=on});
+    function refresh(){
+      if(learningView.classList.contains('show')&&!learningStageView.classList.contains('hidden')&&learningCurrentCategory)showLearningStages(learningCurrentCategory);
+      if(!roughHost.hidden&&roughHost.querySelector('fieldset'))roughMenu();
+      if(!examHost.classList.contains('hidden')&&examHost.querySelector('.exam-grade-grid'))examRenderMenu();
+    }
+    function relock(){until=0;clearTimeout(endTimer);shown=false;message='';refresh()}
+    function fail(text){flight=null;clearTimeout(failTimer);busy(false);say(text)}
+    function submit(input){
+      const pin=input.value.normalize('NFKC').trim();input.value='';
+      if(flight)return;
+      if(!stampProfile||!learningDevice){say('ちょこまな{本体|ほんたい}から{開|ひら}くと、PINで{解除|かいじょ}できます。');return}
+      if(!/^[0-9]{6}$/.test(pin)){say('PINは{数字|すうじ}6{桁|けた}で{入力|にゅうりょく}してください。');return}
+      const mine=flight={id:stampUuid(),owner:stampProfile};
+      busy(true);say('PINを{確認|かくにん}しています…');
+      failTimer=setTimeout(()=>{if(flight===mine)fail('PINを{確認|かくにん}できませんでした。もう{一度|いちど}{入力|にゅうりょく}してください。')},25000);
+      const started=Date.now();
+      // 学習記録を送っている途中なら、終わるのを待ってから送る（送信が重なって片方が消えないように）。
+      (function send(){
+        if(flight!==mine)return;
+        if(learningInFlight&&Date.now()-started<8000){setTimeout(send,200);return}
+        window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',value:{action:'lock_pin',request_id:mine.id,pin,device_token:learningDevice}},'*');
+      })();
+    }
+    window.addEventListener('message',event=>{
+      if(event.source!==window.parent||event.data?.type!=='streamlit:render')return;
+      const r=event.data.args?.lock_pin_result;
+      if(!flight||!r||r.request_id!==flight.id)return;
+      if(flight.owner!==stampProfile){fail('');return}
+      if(!r.ok){fail(({pin:'PINが{違|ちが}います。',wait:'{操作|そうさ}が{続|つづ}いたため、10{分|ぷん}ほど{待|ま}ってからお{試|ため}しください。',unset:'{管理用|かんりよう}PINが{未設定|みせってい}です。みまもりで{設定|せってい}してください。'})[r.code]||'PINを{確認|かくにん}できませんでした。{通信|つうしん}{状態|じょうたい}を{確認|かくにん}してください。');return}
+      flight=null;clearTimeout(failTimer);owner=stampProfile;until=Date.now()+Number(r.seconds)*1000;shown=false;message='';
+      clearTimeout(endTimer);endTimer=setTimeout(relock,Number(r.seconds)*1000);
+      refresh();
+    });
+    // 鍵のある画面の下に、PINの入力欄（解除中は残り時間の案内）を付ける。
+    function mount(host,locked){
+      host.querySelectorAll('.cm-lock-pin').forEach(el=>el.remove());
+      if(!locked)return;
+      const box=document.createElement('section');box.className='cm-lock-pin';
+      if(isOpen()){
+        const time=new Date(until).toLocaleTimeString('ja-JP',{timeZone:'Asia/Tokyo',hour:'2-digit',minute:'2-digit'});
+        box.innerHTML='<p></p><button type="button">{鍵|かぎ}をかけ{直|なお}す</button>';
+        box.querySelector('p').textContent='🔓 {鍵|かぎ}を{解除中|かいじょちゅう}（'+time+'まで）';
+        box.querySelector('button').onclick=relock;
+      }else{
+        box.innerHTML='<button type="button" class="cm-lock-pin-toggle">🔑 {保護者|ほごしゃ}の{方|かた}へ：PINで{鍵|かぎ}を{開|あ}ける</button>'+
+          '<form autocomplete="off"><p>みまもりの{管理用|かんりよう}PIN（{数字|すうじ}6{桁|けた}）を{入力|にゅうりょく}すると、10{分間|ぷんかん}だけ{鍵|かぎ}が{開|あ}きます。</p>'+
+          '<input type="password" inputmode="numeric" maxlength="6" autocomplete="off" aria-label="管理用PIN"> <button type="submit">PINで{解除|かいじょ}</button></form>'+
+          '<p class="cm-lock-pin-message" role="status"></p>';
+        const form=box.querySelector('form'),input=box.querySelector('input');
+        form.hidden=!shown;box.querySelector('.cm-lock-pin-message').textContent=message;
+        if(flight)form.querySelector('button').disabled=true;
+        box.querySelector('.cm-lock-pin-toggle').onclick=()=>{shown=form.hidden;form.hidden=!shown;if(!flight)say('');scheduleAppFrameHeight();if(shown)input.focus({preventScroll:true})};
+        form.onsubmit=event=>{event.preventDefault();submit(input);scheduleAppFrameHeight()};
+      }
+      host.append(box);scheduleAppFrameHeight();
+    }
+    return {isOpen,mount};
+  })();
+  """
+SOROBAN_LOCK_PIN_CSS = ('<style>.cm-lock-pin{margin:18px 0 8px;padding:12px;border:1px dashed #b7cdbf;border-radius:12px;text-align:center;color:#344538}'
+    '.cm-lock-pin p{margin:4px 0 10px;font-size:14px;line-height:2}.cm-lock-pin p:empty{display:none}.cm-lock-pin form{margin-top:12px}.cm-lock-pin form[hidden]{display:none}'
+    '.cm-lock-pin input{width:9em;min-height:44px;box-sizing:border-box;padding:8px;border:1px solid #809a99;border-radius:10px;font-size:18px;text-align:center;letter-spacing:.2em}'
+    '.cm-lock-pin button{min-height:44px;padding:8px 14px;border:1px solid #809a99;border-radius:10px;background:#fff;color:#284f3e;font:inherit;font-size:14px;cursor:pointer}'
+    '.cm-lock-pin button:disabled{opacity:.5}.cm-lock-pin-message{color:#a33b2c}</style>\n')
+SOROBAN_LOCK_PIN_EDITS = [
+    ("function tutorialLessonUnlocked(\n    categoryKey,\n    index\n  ) {\n    if (index === 0) {",
+     SOROBAN_LOCK_PIN_JS + "function tutorialLessonUnlocked(\n    categoryKey,\n    index,\n    ignorePin = false\n  ) {\n    if (index === 0 || (!ignorePin && cmLockPin.isOpen())) {"),
+    ("function roughUnlocked(gold,op,level){\n",
+     "function roughUnlocked(gold,op,level,ignorePin=false){\n  if(!ignorePin&&cmLockPin.isOpen())return true;\n"),
+    ("button.dataset.graduationMenu='soroban:estimate:'+button.dataset.op+':'+button.dataset.level;\n  applyGraduationButtons();\n",
+     "button.dataset.graduationMenu='soroban:estimate:'+button.dataset.op+':'+button.dataset.level;\n  applyGraduationButtons();\n"
+     "  cmLockPin.mount(roughHost,roughOps.some((_,i)=>roughLevels.some((_,j)=>!roughUnlocked(gold,i,j,true))));\n"),
+    ("function examUnlocked(key){const g=SOROBAN_EXAM_GRADES.find(x=>x.key===key);return !!g&&g.rank<=examPassedRank()+1}",
+     "function examUnlocked(key,ignorePin=false){const g=SOROBAN_EXAM_GRADES.find(x=>x.key===key);return !!g&&((!ignorePin&&cmLockPin.isOpen())||g.rank<=examPassedRank()+1)}"),
+]
+
+
+def _soroban_lock_pin_frontend(frontend):
+    for old, new in SOROBAN_LOCK_PIN_EDITS:
+        assert frontend.count(old) == 1, old[:60]
+        frontend = frontend.replace(old, new, 1)
+    # 学習モードのSTEP一覧と検定の級一覧は、描き終わったあとに入力欄を付ける。
+    import re
+    frontend, n = re.subn(r"function showLearningStages\(\s*categoryKey\s*\) \{",
+        "function showLearningStages(categoryKey) {\n    drawLearningStages(categoryKey);\n"
+        "    cmLockPin.mount(learningStageView, learningCategories[categoryKey].lessons.some((_, i) => !tutorialLessonUnlocked(categoryKey, i, true)));\n"
+        "  }\n  function drawLearningStages(categoryKey) {", frontend)
+    assert n == 1
+    old = "function examRenderMenu(){"
+    assert frontend.count(old) == 1
+    frontend = frontend.replace(old, "function examRenderMenu(){examDrawMenu();cmLockPin.mount(examHost,SOROBAN_EXAM_GRADES.some(g=>!examUnlocked(g.key,true)))}\nfunction examDrawMenu(){", 1)
+    cut = frontend.index('<script>')
+    return frontend[:cut] + SOROBAN_LOCK_PIN_CSS + frontend[cut:]
+
+
 def _soroban_preview_frontend(frontend):
     """みまもりの「むずかしい」一覧から開いた1問を、記録せずに解ける確認モード。"""
     head = '<meta charset="utf-8">'
@@ -1674,6 +1777,7 @@ def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, ku
     frontend = _soroban_interval_merge_frontend(frontend)
     frontend = _mic_raw_frontend(frontend)
     frontend = _soroban_exam_lock_frontend(frontend)
+    frontend = _soroban_lock_pin_frontend(frontend)
     frontend = _soroban_preview_frontend(frontend)
     frontend = _soroban_priority_frontend(frontend)
     frontend = _soroban_redo_frontend(frontend)
@@ -2173,9 +2277,42 @@ def cm_soroban_graduation_sync(event):
     except Exception:result['error']='graduation_sync_failed'
     return result
 
+CM_LOCK_PIN_SECONDS = 600  # みまもり・集約アプリ（お休みモード）のPIN解除と同じ10分間
+
+
+def cm_verify_watch_pin(profile, pin):
+    """みまもりの管理用PIN（cm_watch_pins）と同じPINで確認する。試行回数の制限もみまもりと共通。"""
+    import hmac, re
+    if not isinstance(pin, str) or not re.fullmatch(r'[0-9]{6}', pin):
+        return 'pin'
+    bucket = hashlib.sha256(('watch:pin:' + profile).encode()).hexdigest()
+    if cm_request('POST', '/rest/v1/rpc/chokomana_account_gate', {'bucket_key': bucket}) is not True:
+        return 'wait'
+    rows = cm_request('GET', '/rest/v1/cm_watch_pins', params={
+        'profile_id': 'eq.' + profile, 'select': 'hash', 'limit': '1'}) or []
+    salt, _, expected = (str(rows[0].get('hash') or '') if rows else '').partition(':')
+    if not salt or not expected:
+        return 'unset'
+    actual = hashlib.pbkdf2_hmac('sha256', pin.encode(), bytes.fromhex(salt), 210000, 32).hex()
+    return 'ok' if hmac.compare_digest(actual, expected) else 'pin'
+
+
+def cm_lock_pin_result(event):
+    try:
+        profile = cm_resolve_identity(event.get('device_token'))
+        code = cm_verify_watch_pin(profile, event.get('pin')) if profile else 'failed'
+    except Exception:
+        code = 'failed'
+    return {'request_id': event.get('request_id'), 'ok': code == 'ok', 'code': code, 'seconds': CM_LOCK_PIN_SECONDS}
+
+
 def process_soroban_stamp_event(event):
     from uuid import UUID
     if not isinstance(event,dict):return False
+    if event.get('action')=='lock_pin':
+        if not event.get('request_id') or event.get('request_id')==st.session_state.get('cm_lock_pin_last_request'):return False
+        st.session_state['cm_lock_pin_last_request']=event['request_id']
+        st.session_state['cm_lock_pin_result']=cm_lock_pin_result(event);return True
     if event.get('action')=='graduation_sync':
         if not event.get('request_id') or event.get('request_id')==st.session_state.get('cm_graduation_last_request'):return False
         st.session_state['cm_graduation_last_request']=event['request_id']
@@ -2531,6 +2668,7 @@ stamp_result=st.session_state.get('soroban_stamp_result')
 event=_component(cm_tts=_cm_tts_args(),cm_haste=_cm_haste_args(),hub_speech_speed=st.query_params.get('cm_speech_speed'),graduation_result=(st.session_state.get('cm_graduation_result') if (st.session_state.get('cm_graduation_result') or {}).get('profile_id')==stamp_profile_id() else None),stamp_result=stamp_result,stamp_profile_id=stamp_profile_id(),
     plan_launch=_plan_assignment,
     exam_passed_rank=cm_exam_passed_rank(stamp_profile_id()),
+    lock_pin_result=st.session_state.get('cm_lock_pin_result'),
     link_status=st.session_state.get('cm_link_status','not_linked'),
     identity_ready=st.session_state.get('startup_identity_ready',False),
     bgm_urls=st.session_state.get('startup_bgm_urls',{}),startup_timings=_startup_timings,
