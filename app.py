@@ -2051,9 +2051,25 @@ def _soroban_parent_review_frontend(frontend):
     return frontend
 
 
+# 「不正解」と言わず「残念」と出す（2027-01-01、ちょこまな共通）：暗算モードの判定と、チャレンジの成績・問題ごとの結果。
+SOROBAN_ZANNEN_PATCHES = [
+    ("`不正解。正解は ${anzanQuestion.answer}`;", "`残念。正解は ${anzanQuestion.answer}`;"),
+    ("`不正解\\n正解は ${anzanQuestion.answer}`;", "`残念\\n正解は ${anzanQuestion.answer}`;"),
+    ("`不正解${challengeScore.wrongCount}問`;", "`残念${challengeScore.wrongCount}問`;"),
+    (': "不正解";', ': "残念";'),
+]
+
+def _soroban_zannen_frontend(frontend):
+    for before, after in SOROBAN_ZANNEN_PATCHES:
+        assert frontend.count(before) == 1, 'soroban zannen: ' + before[:40]
+        frontend = frontend.replace(before, after, 1)
+    return frontend
+
+
 @st.cache_resource(max_entries=2)
 def stamp_component(packed_html, bgm_json, version_json, kuku_gold_medal_uri, kuku_silver_medal_uri, kuku_bronze_medal_uri):
     frontend = __import__('zlib').decompress(__import__('base64').b64decode(packed_html)).decode('utf-8')
+    frontend = _soroban_zannen_frontend(frontend)
     frontend = _cm_parent_question_frontend(frontend)
     frontend = (
         frontend
